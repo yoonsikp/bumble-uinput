@@ -11,7 +11,7 @@ detached, no reset while another driver, e.g. the chip's Wi-Fi, holds an interfa
 leaves the network (an empty network namespace) and becomes the user bumble; only after that is
 Bumble imported (/usr/lib/bumble-uinput), with just those two files. State in /etc/bumble-uinput.
 """
-import asyncio, ctypes, fcntl, glob, json, os, pwd, secrets, struct, sys, time
+import asyncio, ctypes, fcntl, glob, json, os, pwd, secrets, stat, struct, sys, time
 
 STATE, RUN = "/etc/bumble-uinput", "/var/run/bumble-uinput"
 SYS = os.environ.get("SYS", "/sys")   # another path: tests
@@ -49,26 +49,38 @@ def uinput():
 
 
 def adapter():
-    """The first USB Bluetooth adapter (an interface of class e0/01/01): its raw USB file and its
+    """The first USB Bluetooth adapter (an interface of class e0/01/01): its /sys folder and its
     Bluetooth interfaces (class e0), or None."""
     for interface in sorted(glob.glob(SYS + "/bus/usb/devices/*:*")):
         if [read(f"{interface}/bInterface{x}") for x in ("Class", "SubClass", "Protocol")] == ["e0", "01", "01"]:
             device = interface.rsplit(":", 1)[0]
             numbers = {int(read(f"{i}/bInterfaceNumber"), 16) for i in glob.glob(device + ":*")
                        if read(f"{i}/bInterfaceClass") == "e0"}
-            return f"/dev/bus/usb/{int(read(device + '/busnum')):03d}/{int(read(device + '/devnum')):03d}", numbers
+            return device, numbers
     return None
 
 
 def open_adapter():
-    """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces."""
-    # waits for one to be plugged in, and for its device file (made by procd's hotplug, just after)
-    while not (found := adapter()) or not os.path.exists(found[0]):
-        time.sleep(2)
-    path, numbers = found
-    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces.
+    Opened through a device file of its own, made from the numbers in /sys: whatever is (or isn't)
+    at /dev/bus/usb doesn't matter."""
+    if not (found := adapter()):
+        print("bumble-uinput: waiting for a USB Bluetooth adapter", flush=True)
+        while not (found := adapter()):
+            time.sleep(2)
+    device, numbers = found
+    major, minor = map(int, read(device + "/dev").split(":"))   # e.g. 189:4
+    node = os.path.join(RUN, "adapter")
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    if os.path.lexists(node):
+        os.unlink(node)
+    os.mknod(node, 0o600 | stat.S_IFCHR, os.makedev(major, minor))
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    finally:
+        os.unlink(node)
     fcntl.ioctl(fd, USBDEVFS_DROP_PRIVILEGES, struct.pack("I", sum(1 << n for n in numbers)))
-    print(f"bumble-uinput: adapter {path}, interfaces {sorted(numbers)}", flush=True)
+    print(f"bumble-uinput: adapter {os.path.basename(device)} ({major}:{minor}), interfaces {sorted(numbers)}", flush=True)
     return fd
 
 

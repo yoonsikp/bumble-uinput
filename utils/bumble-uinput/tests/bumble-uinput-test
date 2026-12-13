@@ -139,17 +139,26 @@ with tempfile.TemporaryDirectory() as sys_dir:
         for name, value in files.items():
             with open(os.path.join(sys_dir, path, name), "w") as f:
                 f.write(value + "\n")
-    node("bus/usb/devices/1-3", busnum="1", devnum="4")
+    node("bus/usb/devices/1-3", busnum="1", devnum="4", dev="189:3")
     node("bus/usb/devices/1-3:1.0", bInterfaceClass="03", bInterfaceSubClass="01", bInterfaceProtocol="01",
          bInterfaceNumber="00")   # a keyboard: not it
-    node("bus/usb/devices/1-7", busnum="1", devnum="5")
+    node("bus/usb/devices/1-7", busnum="1", devnum="5", dev="189:4")
     for number, (cls, sub, proto) in {"00": ("e0", "01", "01"), "01": ("e0", "01", "01"),
                                       "02": ("ff", "ff", "ff")}.items():
         node(f"bus/usb/devices/1-7:1.{int(number)}", bInterfaceClass=cls, bInterfaceSubClass=sub,
              bInterfaceProtocol=proto, bInterfaceNumber=number)
     launcher.SYS = sys_dir
-    check("the combo adapter: its raw USB file, only its Bluetooth interfaces (not the Wi-Fi one)",
-          launcher.adapter() == ("/dev/bus/usb/001/005", {0, 1}), launcher.adapter())
+    check("the combo adapter: its /sys folder, only its Bluetooth interfaces (not the Wi-Fi one)",
+          launcher.adapter() == (f"{sys_dir}/bus/usb/devices/1-7", {0, 1}), launcher.adapter())
+    if os.geteuid() == 0:   # its own device file, from 189:4 in /sys (here: no such USB device, so ENXIO/ENODEV)
+        launcher.RUN = tempfile.mkdtemp()
+        os.symlink("/nowhere", os.path.join(launcher.RUN, "adapter"))   # a leftover in the way
+        try:
+            launcher.open_adapter()
+            check("opens the adapter through its own device file", False, "opened?")
+        except OSError as error:
+            check("opens the adapter through its own device file 189:4 (a leftover replaced, then removed)",
+                  error.errno in (6, 19) and os.listdir(launcher.RUN) == [], (error, os.listdir(launcher.RUN)))
 
 
 # ---- pairing and serving, over Bumble's in-memory link ----
