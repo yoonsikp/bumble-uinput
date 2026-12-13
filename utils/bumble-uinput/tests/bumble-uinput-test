@@ -274,6 +274,47 @@ with tempfile.TemporaryDirectory() as state:
     asyncio.run(asyncio.wait_for(bluetooth(state), 90))
 
 
+# ---- pairing: choosing from the list ----
+async def choosing(state):
+    link = LocalLink()
+    host = device("bumble-uinput", "C0:DE:00:00:00:03", Controller("C1", link=link))
+    keyboards = [device(name, address, Controller(name, link=link)) for name, address in
+                 (("Keyboard One", "F1:00:00:00:00:01"), ("Keyboard Two", "F2:00:00:00:00:02"))]
+    await host.power_on()
+    bu.setup(host, os.path.join(state, "keys.json"))
+    factory = host.pairing_config_factory
+
+    def shown(connection):
+        config = factory(connection)
+        config.delegate = Shown()
+        return config
+    host.pairing_config_factory = shown
+    for kb in keyboards:
+        kb.pairing_config_factory = lambda c: PairingConfig(sc=True, mitm=True, bonding=True, delegate=Typed())
+        await kb.power_on()
+        await kb.start_advertising(advertising_data=bytes(AdvertisingData([
+            (AdvertisingData.FLAGS, bytes([0x06])),
+            (AdvertisingData.COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS, bytes(bu.HID_SERVICE)),
+            (AdvertisingData.COMPLETE_LOCAL_NAME, kb.name.encode())])), auto_restart=True)
+    read_end, write_end = os.pipe()
+    choices = os.fdopen(read_end)
+
+    async def type_later():
+        await asyncio.sleep(1.5)   # both listed by then
+        os.write(write_end, b"9\n")   # not in the list: asked again
+        await asyncio.sleep(0.3)
+        os.write(write_end, b"2\n")
+    typing = asyncio.ensure_future(type_later())
+    await bu.find_and_pair(host, state, seconds=10, choices=choices, interactive=True)
+    await typing
+    peer = open(os.path.join(state, "peer")).read().strip()
+    check("choosing 2 from the list pairs the second keyboard", peer == "F2:00:00:00:00:02", peer)
+
+
+with tempfile.TemporaryDirectory() as state:
+    asyncio.run(asyncio.wait_for(choosing(state), 60))
+
+
 # ---- the firmware's twin replies ----
 async def twins():
     got = []

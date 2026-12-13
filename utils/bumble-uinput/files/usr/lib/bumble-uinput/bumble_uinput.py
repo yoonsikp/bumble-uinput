@@ -522,25 +522,54 @@ async def serve_paired(device, out, state):
     await bridge(device, open(peer).read().strip(), Session(out), os.path.join(state, "layout.json"))
 
 
-async def find_and_pair(device, state, seconds=60):
-    """Find a keyboard or mouse in pairing mode (advertising the HID service), pair with it and
-    remember it as the device to serve."""
-    found = asyncio.get_running_loop().create_future()
+async def find_and_pair(device, state, seconds=60, choices=sys.stdin, interactive=None):
+    """List the keyboards and mice in pairing mode (advertising the HID service) as they're found,
+    pair with the one whose number is typed (the first one found, without a terminal), and remember
+    it as the device to serve."""
+    loop = asyncio.get_running_loop()
+    found, chosen = [], loop.create_future()   # found: [address, name]
+    interactive = choices.isatty() if interactive is None else interactive
 
     def advertisement(ad):
         uuids = (ad.data.get(AdvertisingData.COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS) or []) + \
                 (ad.data.get(AdvertisingData.INCOMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS) or [])
-        if HID_SERVICE in uuids and ad.is_connectable and not found.done():
-            found.set_result((ad.address, ad.data.get(AdvertisingData.COMPLETE_LOCAL_NAME) or "?"))
+        name = ad.data.get(AdvertisingData.COMPLETE_LOCAL_NAME) or ad.data.get(AdvertisingData.SHORTENED_LOCAL_NAME)
+        known = next((entry for entry in found if entry[0] == ad.address), None)
+        if known:
+            if name and known[1] == "?":   # its name came in a later packet (the scan response)
+                known[1] = name
+                print(f"{found.index(known) + 1}. is {name}", flush=True)
+        elif HID_SERVICE in uuids and ad.is_connectable:
+            found.append([ad.address, name or "?"])
+            print(f"{len(found)}. {name or '?'} ({ad.address})", flush=True)
+            if not interactive and not chosen.done():
+                chosen.set_result(0)
+
+    def typed():
+        line = choices.readline().strip()
+        if line.isdigit() and 1 <= int(line) <= len(found):
+            if not chosen.done():
+                chosen.set_result(int(line) - 1)
+        elif line or not found:
+            log(f"type a number from the list (1 to {len(found)}), then Enter" if found else
+                "nothing found yet: put it in pairing mode")
 
     device.on(device.EVENT_ADVERTISEMENT, advertisement)
-    log(f"looking for a keyboard or mouse in pairing mode ({seconds} s)")
+    if interactive:
+        loop.add_reader(choices, typed)
+        log(f"looking for keyboards and mice in pairing mode ({seconds} s): type the number of yours, then Enter")
+    else:
+        log(f"looking for a keyboard or mouse in pairing mode ({seconds} s)")
     await device.start_scanning()
     try:
-        address, name = await asyncio.wait_for(found, seconds)
+        index = await asyncio.wait_for(chosen, seconds)
     except asyncio.TimeoutError:
-        sys.exit("bumble-uinput: none found; is it in pairing mode?")
+        sys.exit("bumble-uinput: " + ("nothing chosen" if found else "none found; is it in pairing mode?"))
+    finally:
+        if interactive:
+            loop.remove_reader(choices)
     await device.stop_scanning()
+    address, name = found[index]
     log(f"pairing with {name} ({address})")
     connection = await device.connect(address)
     await connection.pair()
