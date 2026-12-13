@@ -8,7 +8,8 @@ but nothing in it depends on superwrt.
 | --- | --- |
 | `utils/bumble-uinput` | the service, and `/etc/init.d/bumble-uinput pair` |
 | `lang/python3-bumble` | [Bumble](https://github.com/google/bumble) (the Bluetooth host stack, in Python) without its apps and tools, with pyee and libusb1 |
-| `firmware/rtl8723d-bt-firmware` | the patch for a Realtek RTL8723D on its ROM firmware, from linux-firmware |
+| `firmware/rtl-bt-firmware` | Realtek's USB Bluetooth patches and configs (`rtl_bt/`), from linux-firmware, with its links |
+| `firmware/ibt-firmware-links` | the other names linux-firmware gives Intel's Bluetooth firmware (OpenWrt's `ibt-firmware` has only the files) |
 
 ## Use
 In the OpenWrt tree's `feeds.conf`:
@@ -49,7 +50,7 @@ The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
  confined: adapter file with dropped rights, no network, user bumble
    |
    v
- reset, and a Realtek chip on its ROM gets its patch
+ firmware: Qualcomm over USB, Intel in its bootloader, reset, Realtek on its ROM
    |
    +-- no /etc/bumble-uinput/peer --> waits until stopped (see pair, below)
    |
@@ -111,9 +112,20 @@ The adapter's firmware sees the link keys and every key press: LE encryption run
 controller, as with any Bluetooth stack.
 
 ## Adapters
-Any USB adapter that works without firmware. A Realtek chip on its ROM gets its patch first
-(uploaded as Linux's btrtl does it), if the firmware package is installed. Tested: RTL8723DU
-(`0bda:d723`).
+Any USB Bluetooth adapter. The ones that need firmware get it from `/lib/firmware`, loaded as
+Linux loads it (`drivers/bluetooth`); a chip already running its firmware is left as it is:
+
+| Chips | Firmware package | Loaded |
+| --- | --- | --- |
+| Realtek (RTL8723A/B/D, 8821A/C, 8761A/B/C, 8822B/C, 8852A/B/BT/C, 8851B, 8922A) | `rtl-bt-firmware` | on its ROM, after the reset: the patch for its ROM version (both file formats), and its config (btrtl.c) |
+| Intel AX201, AX200, 9560, 9260, 8265 | `ibt-firmware-links` (pulls in `ibt-firmware`) | in its bootloader: its `.sfi` (e.g. `ibt-19-32-4.sfi` on many AX201s), booted, then its `.ddc` (btintel.c) |
+| Intel AX210, AX211, BE200 | the same | Bumble's Intel driver |
+| Qualcomm ROME (QCNFA222 and other QCA9377/QCA6174), WCN6855, WCN785x | `ar3k-firmware` | over USB before anything else: rampatch, then NVM (btusb.c) |
+| CSR8510 and others | none | |
+
+Not done: Intel's ROM-patched 7260/3160, Realtek's UART chips (none are USB).
+
+Tested: RTL8723DU (`0bda:d723`). The rest is tested against stand-ins (`tests/firmware-test`).
 
 The first adapter found is used. To use another one (e.g. a dongle, not a laptop's own), give
 its id as `lsusb` shows it:
@@ -127,6 +139,8 @@ uci commit bumble-uinput
 ## Tests
 ```
 utils/bumble-uinput/tests/bumble-uinput-test
+utils/bumble-uinput/tests/firmware-test [linux-firmware folder]
 ```
-Needs a Python with Bumble (`pip install bumble`); the privilege drop is tested only as root with
-a user `bumble`.
+Need a Python with Bumble (`pip install bumble`). The privilege drop is tested only as root with
+a user `bumble`; the firmware loaders also against the real files, given an unpacked
+linux-firmware release.

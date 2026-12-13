@@ -15,16 +15,16 @@ import usb1
 from bumble import hci
 from bumble.core import UUID, AdvertisingData
 from bumble.device import ConnectionParametersPreferences, Device, DeviceConfiguration, Peer
-from bumble.drivers import rtk
 from bumble.host import Host
 from bumble.keys import JsonKeyStore
 from bumble.pairing import PairingConfig, PairingDelegate
 from bumble.transport.usb import UsbPacketSink, UsbPacketSource, UsbTransport, find_endpoints
 
+import firmware
+
 SCROLL = 10    # scroll per unit of movement while the middle button is held (120: a wheel notch)
 # How long the link may go without a packet before it counts as lost (Bumble's default: 720 ms)
 SUPERVISION_TIMEOUT = 6000   # ms
-FIRMWARE = "/lib/firmware/rtl_bt"
 
 # Keyboard page usage -> Linux key code, as the kernel's hid-input maps them
 HID_KEYS = [
@@ -282,7 +282,8 @@ class Session:
 # ---- The adapter ----
 
 def transport(fd):
-    """Bumble's USB transport on the adapter's opened raw USB file FD (no device search)."""
+    """Bumble's USB transport on the adapter's opened raw USB file FD (no device search), and the
+    adapter's (vendor id, product id). A Qualcomm chip gets its firmware first, over USB."""
     context = usb1.USBContext(with_device_discovery=False)
     context.open()
     handle = context.wrapSysDevice(fd)
@@ -290,62 +291,18 @@ def transport(fd):
     endpoints = find_endpoints(device, False)
     if endpoints is None:
         sys.exit("bumble-uinput: the adapter has no Bluetooth interface")
+    ids = (device.getVendorID(), device.getProductID())
+    log(f"adapter {ids[0]:04x}:{ids[1]:04x}")
+    if ids in firmware.QCA_USB:
+        try:
+            firmware.load_qca(handle)
+        except Exception as error:
+            log(f"firmware not loaded: {error or type(error).__name__}")
     _, acl, sco, interrupt_in, bulk_in, isochronous_in, bulk_out, isochronous_out = endpoints
-    metadata = {"vendor_id": device.getVendorID(), "product_id": device.getProductID()}
+    metadata = {"vendor_id": ids[0], "product_id": ids[1]}
     source = UsbPacketSource(handle, metadata, interrupt_in, bulk_in, isochronous_in)
     sink = UsbPacketSink(handle, bulk_out, isochronous_out, acl.getNumber())
-    return UsbTransport(context, handle, acl, sco, source, sink)
-
-
-# The download command with the piece's real length (Bumble's always carries 252 bytes)
-@hci.HCI_SyncCommand.sync_command(rtk.HCI_RTK_Download_ReturnParameters)
-@dataclass
-class HCI_RTK_Download_Command(hci.HCI_SyncCommand[rtk.HCI_RTK_Download_ReturnParameters]):
-    index: int = field(metadata=hci.metadata(1))
-    payload: bytes = field(metadata=hci.metadata("*"))
-
-
-def pieces(payload):
-    """[(index, data)] as Linux's btrtl.c rtl_download_firmware makes them: length / 252 + 1
-    pieces, numbered 0 to 0x7f and then from 1 again, the last one marked with 0x80. (Bumble's
-    own uploader numbers from 0 again and pads the last piece: an RTL8723D doesn't take that.)"""
-    count = len(payload) // 252 + 1
-    result = []
-    for n in range(count):
-        index = n if n < 0x80 else (n - 0x80) % 0x7F + 1
-        if n == count - 1:
-            index |= 0x80
-        result.append((index, payload[n * 252:(n + 1) * 252]))
-    return result
-
-
-async def patch_realtek(host, folder=FIRMWARE):
-    """A Realtek chip still on its ROM firmware: its patch from FOLDER, if there."""
-    before = await host.send_sync_command(hci.HCI_Read_Local_Version_Information_Command())
-    info = rtk.Driver.find_driver_info(before.hci_version, before.hci_subversion, before.lmp_subversion)
-    if info is None:   # not Realtek, or already patched
-        return
-    path = os.path.join(folder, info.fw_name)
-    if not os.path.exists(path):
-        log(f"Realtek chip on its ROM firmware: no {path}, running on the ROM")
-        return
-    rom_version = 0
-    if info.has_rom_version:
-        response = await host.send_sync_command_raw(rtk.HCI_RTK_Read_ROM_Version_Command())
-        rom_version = response.return_parameters.version
-    patch = next((data for chip_id, data, _ in rtk.Firmware(open(path, "rb").read()).patches
-                  if chip_id == rom_version + 1), None)
-    if patch is None:
-        log(f"{info.fw_name} has no patch for ROM version {rom_version}, running on the ROM")
-        return
-    config_path = os.path.join(folder, info.config_name) if info.config_name else None
-    config = open(config_path, "rb").read() if config_path and os.path.exists(config_path) else b""
-    for n, (index, data) in enumerate(pieces(patch + config)):
-        response = await host.send_sync_command_raw(HCI_RTK_Download_Command(index=index, payload=data))
-        if response.return_parameters.status != hci.HCI_SUCCESS:
-            raise RuntimeError(f"firmware piece {n} refused")
-    after = await host.send_sync_command(hci.HCI_Read_Local_Version_Information_Command())
-    log(f"Realtek firmware {info.fw_name} loaded (version {after.hci_subversion:04X}{after.lmp_subversion:04X})")
+    return UsbTransport(context, handle, acl, sco, source, sink), ids
 
 
 # ---- Bluetooth ----
@@ -498,15 +455,22 @@ async def bridge(device, address, session, layout_path=None):
 
 
 async def started(fd, state):
-    """The adapter on FD, its firmware patched, as a powered Bumble device with its key store."""
-    usb = transport(fd)
+    """The adapter on FD, with its firmware (see firmware.py), as a powered Bumble device with its
+    key store. A chip whose firmware didn't load is used as it is: on its ROM it works too, if
+    less well (an Intel chip left in its bootloader won't, and the reset fails)."""
+    usb, ids = transport(fd)
     host = Host(usb.source, usb.sink)
     without_twin_replies(host)
-    await host.reset(driver_factory=None)   # Bumble's own Realtek uploader stays out
+    if ids in firmware.INTEL_USB:
+        try:
+            await asyncio.wait_for(firmware.load_intel(host), 30)
+        except Exception as error:
+            log(f"firmware not loaded: {error or type(error).__name__}")
+    await host.reset(driver_factory=None)   # Bumble's own drivers stay out
     try:
-        await patch_realtek(host)
-    except Exception as error:   # on the ROM it works too, if less well: better than stopping
-        log(f"firmware not loaded ({error}), running on the ROM")
+        await firmware.load_realtek(host)
+    except Exception as error:
+        log(f"firmware not loaded: {error or type(error).__name__}")
     device = Device(config=DeviceConfiguration.from_file(os.path.join(state, "device.json")), host=host)
     await device.power_on()
     setup(device, os.path.join(state, "keys.json"))

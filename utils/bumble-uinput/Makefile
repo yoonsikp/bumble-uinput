@@ -19,7 +19,8 @@ define Package/bumble-uinput/description
  Pair once with /etc/init.d/bumble-uinput pair; from then on the keyboard or mouse is a uinput
  device (superwrt's d0 takes it with all_inputs 1). Bumble (the Bluetooth host stack, in Python) runs as
  the user bumble, without network, on the adapter's raw USB file opened with dropped rights.
- A Realtek chip on its ROM firmware gets its patch if it's installed (rtl8723d-bt-firmware).
+ Adapters that need firmware get it from /lib/firmware, as Linux loads it: Realtek
+ (rtl-bt-firmware), Intel (ibt-firmware), Qualcomm (ar3k-firmware, e.g. for a QCNFA222).
 endef
 
 define Package/bumble-uinput/conffiles

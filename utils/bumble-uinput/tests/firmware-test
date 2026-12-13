@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Tests for firmware.py, against stand-ins for the chips: what each loader sends, and when.
+Needs a Python with Bumble; give it an unpacked linux-firmware release to also check the real
+files (Realtek, Qualcomm, Intel):
+
+  firmware-test [linux-firmware folder]
+"""
+import asyncio, os, struct, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "files", "usr", "lib", "bumble-uinput"))
+try:
+    import firmware
+except ImportError as error:
+    sys.exit(f"needs Bumble ({error})")
+from bumble.drivers import rtk
+from bumble.host import Host
+
+REAL = sys.argv[1] if len(sys.argv) > 1 else None
+failed = 0
+
+
+def check(what, ok, detail=""):
+    global failed
+    failed += not ok
+    print("ok  " if ok else "FAIL", what, "" if ok else detail)
+
+
+def real(name):
+    with open(os.path.join(REAL, name), "rb") as f:
+        return f.read()
+
+
+class Chip:
+    """A controller stand-in behind Bumble's host: ANSWER(opcode, parameters) gives the return
+    parameters (status first), or None for no answer. Commands go to .sent."""
+
+    def __init__(self, answer):
+        self.answer, self.sent = answer, []
+        self.host = Host(self, self)
+        self.host.ready = True
+
+    def set_packet_sink(self, sink):   # (as Bumble's source)
+        pass
+
+    def on_packet(self, packet):   # a command from the host
+        opcode, length = struct.unpack_from("<HB", packet, 1)
+        parameters = bytes(packet[4:4 + length])
+        self.sent.append((opcode, parameters))
+        reply = self.answer(opcode, parameters)
+        if reply is not None:
+            self.event(0x0E, bytes([1]) + struct.pack("<H", opcode) + reply)
+
+    def event(self, code, parameters):
+        asyncio.get_running_loop().call_soon(self.host.on_packet, bytes([4, code, len(parameters)]) + parameters)
+
+
+def run(coroutine):
+    return asyncio.run(asyncio.wait_for(coroutine, 10))
+
+
+# ---- Realtek ----
+
+def version(company, lmp, revision, hci):   # Read Local Version Information's return parameters
+    return struct.pack("<BBHBHH", 0, hci, revision, hci, company, lmp)
+
+
+def realtek(lmp=0x8723, revision=0x0D, hci=0x08, rom=1, key=0, company=firmware.REALTEK):
+    state = {"patched": False}
+
+    def answer(opcode, parameters):
+        if opcode == 0x1001:
+            return version(company, 0x8A96 if state["patched"] else lmp, revision, hci)
+        if opcode == 0xFC6D:
+            return bytes([0, rom])
+        if opcode == 0xFC61:
+            return bytes([0, key, 0])
+        if opcode == 0xFC20:
+            state["patched"] = bool(parameters[0] & 0x80)
+            return bytes([0, parameters[0]])
+        return bytes([1])
+    return Chip(answer)
+
+
+def downloads(chip):
+    return [(p[0], p[1:]) for op, p in chip.sent if op == 0xFC20]
+
+
+# The project id: instructions (data, length, opcode) read backwards from the end
+end = bytes([7, 1, 0]) + bytes([0xAA, 0xBB, 0xCC, 2, 5]) + firmware.EXTENSION   # project 7; an opcode 5 of 2 bytes
+check("project id: found reading backwards, past another instruction",
+      firmware.rtl_project(firmware.EPATCH + bytes(20) + end) == 7)
+
+
+def v2(sections):   # an "RTBTCore" file: [(opcode, [(eco, priority, key, data)])]
+    body = b""
+    for opcode, subsections in sections:
+        sub = struct.pack("<HH", len(subsections), 0) + b"".join(
+            struct.pack("<BBBBI", eco, priority, key, 0, len(data)) + data for eco, priority, key, data in subsections)
+        body += struct.pack("<II", opcode, len(sub)) + sub
+    return firmware.EPATCH_V2 + bytes(8) + struct.pack("<I", len(sections)) + body + bytes([20, 1, 0]) + firmware.EXTENSION
+
+
+made = v2([(1, [(2, 5, 0, b"A"), (3, 1, 0, b"x"), (2, 1, 0, b"B"), (2, 5, 0, b"C")]),
+           (3, [(2, 0, 7, b"K7"), (2, 0, 9, b"K9")]), (2, [(2, 9, 0, b"D")]), (4, [(2, 0, 0, b"?")])])
+check("v2: the ROM's subsections by priority, a later one first among equals (as btrtl.c's list)",
+      firmware.rtl_patch_v2(made, 1, 0) == b"BCAD", firmware.rtl_patch_v2(made, 1, 0))
+check("v2: with a key, its security header first (priority 0), not another key's",
+      firmware.rtl_patch_v2(made, 1, 7) == b"K7BCAD", firmware.rtl_patch_v2(made, 1, 7))
+check("v2: nothing for another ROM version", firmware.rtl_patch_v2(made, 5, 0) is None)
+
+if REAL:
+    firmware.FIRMWARE = REAL
+    v1_files = v2_files = 0
+    for name in sorted(os.listdir(os.path.join(REAL, "rtl_bt"))):
+        data = real(f"rtl_bt/{name}")
+        if "_fw" not in name or data[:8] not in (firmware.EPATCH, firmware.EPATCH_V2) or name.endswith("s_fw.bin"):
+            continue
+        chips = [lmp for (lmp, _, _), chip in firmware.RTL_CHIPS.items() if name.startswith(chip[0])]
+        project = firmware.rtl_project(data)
+        if chips and firmware.RTL_PROJECTS.get(project) != chips[0]:
+            check(f"{name}: its project is the chip's", False, (project, hex(chips[0])))
+        if data[:8] == firmware.EPATCH:   # against Bumble's own parser
+            v1_files += 1
+            for chip_id, patch, _ in rtk.Firmware(data).patches:
+                if firmware.rtl_patch_v1(data, chip_id - 1) != patch:
+                    check(f"{name}: chip {chip_id}'s patch as Bumble reads it", False)
+        else:
+            v2_files += 1
+            ecos = {firmware.rtl_patch_v2(data, eco - 1, 0) is not None for eco in range(1, 16)}
+            if True not in ecos:
+                check(f"{name}: a patch for some ROM version", False)
+    check(f"Realtek files: {v1_files} v1 (patches as Bumble reads them), {v2_files} v2, projects match",
+          v1_files > 5 and v2_files > 3)
+
+    with tempfile.TemporaryDirectory() as folder:   # rtl_bt with the 8723D's config link
+        os.makedirs(f"{folder}/rtl_bt")
+        for name in ("rtl8723d_fw.bin", "rtl8821c_config.bin"):
+            os.symlink(os.path.join(REAL, "rtl_bt", name), f"{folder}/rtl_bt/{name}")
+        os.symlink("rtl8821c_config.bin", f"{folder}/rtl_bt/rtl8723d_config.bin")
+        firmware.FIRMWARE = folder
+        data, config = real("rtl_bt/rtl8723d_fw.bin"), real("rtl_bt/rtl8821c_config.bin")
+        patch = next(p for chip_id, p, _ in rtk.Firmware(data).patches if chip_id == 2)
+        chip = realtek()
+        run(firmware.load_realtek(chip.host))
+        check("RTL8723D on ROM 1: its patch and config, in btrtl.c's pieces, then the version read",
+              downloads(chip) == firmware.pieces(patch + config) and chip.sent[-1][0] == 0x1001,
+              [(i, len(d)) for i, d in downloads(chip)][-3:])
+        chip = realtek(key=1)
+        run(firmware.load_realtek(chip.host))
+        check("... with a key id: no config", downloads(chip) == firmware.pieces(patch))
+        chip = realtek(lmp=0x8A96)
+        run(firmware.load_realtek(chip.host))
+        check("patched already (another LMP subversion): left as it is", [op for op, _ in chip.sent] == [0x1001])
+        chip = realtek(company=0x000A)
+        run(firmware.load_realtek(chip.host))
+        check("not Realtek (a CSR8510): left as it is", [op for op, _ in chip.sent] == [0x1001])
+        os.unlink(f"{folder}/rtl_bt/rtl8723d_config.bin")
+        chip = realtek()
+        try:
+            run(firmware.load_realtek(chip.host))
+            check("RTL8723D without its config: refused (btrtl.c: needed)", False)
+        except RuntimeError as error:
+            check("RTL8723D without its config: refused (btrtl.c: needed)", "config" in str(error) and not downloads(chip))
+        chip = realtek(lmp=0x8852, revision=0x0C, hci=0x0C)
+        os.symlink(os.path.join(REAL, "rtl_bt", "rtl8852cu_fw_v2.bin"), f"{folder}/rtl_bt/rtl8852cu_fw_v2.bin")
+        os.symlink(os.path.join(REAL, "rtl_bt", "rtl8761bu_config.bin"), f"{folder}/rtl_bt/rtl8852cu_config.bin")
+        run(firmware.load_realtek(chip.host))
+        expected = firmware.rtl_patch_v2(real("rtl_bt/rtl8852cu_fw_v2.bin"), 1, 0) + real("rtl_bt/rtl8761bu_config.bin")
+        check("RTL8852C: the _v2 file (RTBTCore) and its config", downloads(chip) == firmware.pieces(expected))
+    firmware.FIRMWARE = "/nowhere"
+
+
+# ---- Intel ----
+
+def image(boot_address):   # a legacy .sfi: CSS header, key, signature (644 bytes), then commands
+    commands = [(0xFC0E, struct.pack("<IBBB", boot_address, 1, 2, 3)), (0xFC8E, b"abc"),   # 10 + 6
+                (0xFC09, b"z"),                                                         # 4
+                (0xFC10, bytes(249))]                                                   # 252
+    return bytes(range(256)) * 2 + bytes(132) + b"".join(
+        struct.pack("<HB", opcode, len(data)) + data for opcode, data in commands)
+
+
+def intel_chip(sfi, mode=0x06, tlv=False):
+    payload = len(sfi) - 644
+    state = {"sent": 0}
+
+    def answer(opcode, parameters):
+        if opcode == 0xFC05 and parameters == b"\xFF" and tlv:   # the newer form, variant HrP (0x13)
+            return bytes([0, 0x12, 4]) + struct.pack("<I", 0x13 << 16 | 0x37 << 8)
+        if opcode == 0xFC05:
+            return bytes([0, 0x37, 0x13, 0x00, mode, 0x04, 1, 2, 3, 4])
+        if opcode == 0xFC0D:
+            return bytes(23)
+        if opcode == 0xFC09:
+            if parameters[0] == 0x01:
+                state["sent"] += len(parameters) - 1
+            chip.event(0x0E, bytes([1, 0x09, 0xFC, 0]))
+            if state["sent"] == payload:
+                chip.event(0xFF, bytes([0x06]))   # downloaded
+            return None
+        if opcode == 0xFC01:
+            chip.event(0xFF, bytes([0x02]))   # booted
+            return None
+        if opcode == 0xFC8B:
+            return bytes([0])
+        return bytes([1])
+    chip = Chip(answer)
+    return chip
+
+
+sfi = image(0x12345678)
+with tempfile.TemporaryDirectory() as folder:
+    os.makedirs(f"{folder}/intel")
+    with open(f"{folder}/intel/ibt-19-0-4.sfi", "wb") as f:
+        f.write(sfi)
+    with open(f"{folder}/intel/ibt-19-0-4.ddc", "wb") as f:
+        f.write(bytes([2, 0xAA, 0xBB, 1, 0xCC]))
+    firmware.FIRMWARE = folder
+    chip = intel_chip(sfi)
+    run(firmware.load_intel(chip.host))
+    sends = [(p[0], len(p) - 1) for op, p in chip.sent if op == 0xFC09]
+    check("AX201 (HrP) in its bootloader: ibt-19-0-4.sfi in secure sends of up to 252 bytes (header, "
+          "key, signature, then commands to 4-byte boundaries), as btintel.c sends them",
+          sends == [(0, 128), (3, 252), (3, 4), (2, 252), (2, 4), (1, 16), (1, 4), (1, 252)], sends)
+    reset = [p for op, p in chip.sent if op == 0xFC01]
+    check("... booted at the address in its write-boot-params command",
+          reset == [bytes([0, 1, 0, 1]) + struct.pack("<I", 0x12345678)], reset)
+    check("... then its .ddc, record by record",
+          [p for op, p in chip.sent if op == 0xFC8B] == [bytes([2, 0xAA, 0xBB]), bytes([1, 0xCC])])
+    chip = intel_chip(sfi, tlv=True)
+    run(firmware.load_intel(chip.host))
+    check("an older bootloader answering in the newer form: asked again, then the same",
+          [p for op, p in chip.sent if op == 0xFC05] == [b"\xFF", b""] and
+          [p[0] for op, p in chip.sent if op == 0xFC09][:5] == [0, 3, 3, 2, 2])
+    chip = intel_chip(sfi, mode=0x23)
+    run(firmware.load_intel(chip.host))
+    check("running its firmware already: left as it is", [op for op, _ in chip.sent] == [0xFC05])
+    os.unlink(f"{folder}/intel/ibt-19-0-4.sfi")
+    chip = intel_chip(sfi)
+    run(firmware.load_intel(chip.host))
+    check("no .sfi: nothing sent", [op for op, _ in chip.sent] == [0xFC05, 0xFC0D])
+if REAL:
+    firmware.FIRMWARE = REAL
+    sfi = real("intel/ibt-19-0-4.sfi")
+    chip = intel_chip(sfi)
+    run(firmware.load_intel(chip.host))
+    sent = sum(len(p) - 1 for op, p in chip.sent if op == 0xFC09 and p[0] == 1)
+    reset = [p for op, p in chip.sent if op == 0xFC01]
+    check(f"the real ibt-19-0-4.sfi: all {len(sfi) - 644} bytes of commands sent, booted at an address",
+          sent == len(sfi) - 644 and len(reset) == 1 and reset[0][4:] != bytes(4), (sent, reset))
+    firmware.FIRMWARE = "/nowhere"
+
+
+# ---- Qualcomm ----
+
+class Handle:
+    """A USB handle stand-in (usb1's), for a Qualcomm chip: VERSIONS answer the version requests
+    in turn, STATUS the status one. What's written goes to .log."""
+
+    def __init__(self, versions, status=0):
+        self.versions, self.status, self.log = list(versions), status, []
+
+    def controlRead(self, request_type, request, value, index, length, timeout):
+        self.log.append(("read", request_type, request))
+        if request == firmware.QCA_GET_TARGET_VERSION:
+            return struct.pack("<IIIBBH", *self.versions.pop(0)) + bytes(4)
+        return bytes([self.status])
+
+    def controlWrite(self, request_type, request, value, index, data, timeout):
+        self.log.append(("control", request_type, request, bytes(data)))
+        return len(data)
+
+    def bulkWrite(self, endpoint, data, timeout):
+        self.log.append(("bulk", endpoint, bytes(data)))
+        return len(data)
+
+    def claimInterface(self, number):
+        self.log.append(("claim", number))
+
+
+check("NVM names: per board, and the GF variant",
+      firmware.qca_nvm_name(0x00130201, 0, 0, 0x01, 0x0A, 0x8000) == "qca/nvm_usb_00130201_010a.bin" and
+      firmware.qca_nvm_name(0x00130201, 0, 0x400C1211, 0x01, 0x0A, 0x8000) == "qca/nvm_usb_00130201_gf_010a.bin" and
+      firmware.qca_nvm_name(0x00000302, 0, 0, 0x01, 0x0A, 0) == "qca/nvm_usb_00000302.bin")
+handle = Handle([(0x302, 0, 0, 0, 0, 0)], status=0xC0)
+firmware.load_qca(handle)
+check("Qualcomm with its rampatch and NVM already: nothing written",
+      [entry[0] for entry in handle.log] == ["read", "read"], handle.log)
+if REAL:
+    firmware.FIRMWARE = REAL
+    rampatch, nvm = real("qca/rampatch_usb_00000302.bin"), real("qca/nvm_usb_00000302.bin")
+    handle = Handle([(0x302, 0, 0, 0, 0, 0)] * 2)   # QCNFA222 (ROME 3.2)
+    firmware.load_qca(handle)
+    written = [entry for entry in handle.log if entry[0] in ("control", "bulk")]
+    expected = ([("control", 0x40, 0x01, rampatch[:28])] +
+                [("bulk", 0x02, rampatch[at:at + 4096]) for at in range(28, len(rampatch), 4096)] +
+                [("control", 0x40, 0x01, nvm[:4])] +
+                [("bulk", 0x02, nvm[at:at + 4096]) for at in range(4, len(nvm), 4096)])
+    check("QCNFA222 (ROME 3.2): rampatch_usb_00000302.bin, then nvm_usb_00000302.bin "
+          "(headers by control request, the rest in 4 KB to endpoint 2)",
+          written == expected and ("claim", 0) in handle.log, [(e[0], len(e[-1])) for e in written][:4])
+    handle = Handle([(0x302, 0xFFFF, 0, 0, 0, 0)])
+    try:
+        firmware.load_qca(handle)
+        check("a rampatch older than the chip's: refused", False)
+    except RuntimeError:
+        check("a rampatch older than the chip's: refused", not [e for e in handle.log if e[0] == "bulk"])
+
+print("ALL OK" if not failed else f"{failed} FAILED")
+sys.exit(1 if failed else 0)

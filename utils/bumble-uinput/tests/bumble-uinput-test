@@ -130,7 +130,7 @@ def linux(length):   # btrtl.c rtl_download_firmware, transcribed: (index, lengt
 
 for length in (33266, 252 * 130, 100):
     check(f"firmware of {length} bytes: pieces as Linux sends them",
-          [(i, len(d)) for i, d in bu.pieces(bytes(length))] == linux(length))
+          [(i, len(d)) for i, d in bu.firmware.pieces(bytes(length))] == linux(length))
 
 # ---- the adapter in /sys ----
 with tempfile.TemporaryDirectory() as sys_dir:
