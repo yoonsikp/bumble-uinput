@@ -28,7 +28,7 @@ service_started() {
 	done
 }
 
-# Not trusted by d0-devices once the service is gone
+# So that the next start waits for the new one
 service_stopped() {
 	rm -f /var/run/bumble-uinput/device
 }

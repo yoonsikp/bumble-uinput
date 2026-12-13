@@ -5,7 +5,7 @@
   bumble-uinput pair   pair a keyboard or mouse in pairing mode (with the service stopped)
 
 This part runs as root, briefly: it creates the uinput device (its kernel name goes to
-/var/run/bumble-uinput/device, which d0-devices trusts), opens the first USB Bluetooth adapter and
+/var/run/bumble-uinput/device, for the init script), opens the first USB Bluetooth adapter and
 drops its rights on that file (only its Bluetooth interfaces may be claimed, no kernel driver
 detached, no reset while another driver, e.g. the chip's Wi-Fi, holds an interface). Then it
 leaves the network (an empty network namespace) and becomes the user bumble; only after that is
