@@ -151,14 +151,14 @@ with tempfile.TemporaryDirectory() as sys_dir:
     check("the combo adapter: its /sys folder, only its Bluetooth interfaces (not the Wi-Fi one)",
           launcher.adapter() == (f"{sys_dir}/bus/usb/devices/1-7", {0, 1}), launcher.adapter())
     if os.geteuid() == 0:   # its own device file, from 189:4 in /sys (here: no such USB device, so ENXIO/ENODEV)
-        launcher.RUN = tempfile.mkdtemp()
-        os.symlink("/nowhere", os.path.join(launcher.RUN, "adapter"))   # a leftover in the way
+        launcher.DEV = tempfile.mkdtemp()
+        os.symlink("/nowhere", os.path.join(launcher.DEV, "bumble-uinput-adapter"))   # a leftover in the way
         try:
             launcher.open_adapter()
             check("opens the adapter through its own device file", False, "opened?")
         except OSError as error:
             check("opens the adapter through its own device file 189:4 (a leftover replaced, then removed)",
-                  error.errno in (6, 19) and os.listdir(launcher.RUN) == [], (error, os.listdir(launcher.RUN)))
+                  error.errno in (6, 19) and os.listdir(launcher.DEV) == [], (error, os.listdir(launcher.DEV)))
 
 
 # ---- pairing and serving, over Bumble's in-memory link ----

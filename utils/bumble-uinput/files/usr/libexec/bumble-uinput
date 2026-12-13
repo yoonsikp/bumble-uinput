@@ -14,7 +14,7 @@ Bumble imported (/usr/lib/bumble-uinput), with just those two files. State in /e
 import asyncio, ctypes, fcntl, glob, json, os, pwd, secrets, stat, struct, sys, time
 
 STATE, RUN = "/etc/bumble-uinput", "/var/run/bumble-uinput"
-SYS = os.environ.get("SYS", "/sys")   # another path: tests
+SYS, DEV = os.environ.get("SYS", "/sys"), os.environ.get("DEV", "/dev")   # other paths: tests
 USER, NAME = "bumble", "bumble-uinput"
 
 # linux/uinput.h, linux/input-event-codes.h, linux/usbdevice_fs.h, linux/prctl.h
@@ -63,15 +63,15 @@ def adapter():
 def open_adapter():
     """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces.
     Opened through a device file of its own, made from the numbers in /sys: whatever is (or isn't)
-    at /dev/bus/usb doesn't matter."""
+    at /dev/bus/usb doesn't matter. In /dev: /tmp (and /var/run) are mounted nodev, a device file
+    there can't be opened."""
     if not (found := adapter()):
         print("bumble-uinput: waiting for a USB Bluetooth adapter", flush=True)
         while not (found := adapter()):
             time.sleep(2)
     device, numbers = found
     major, minor = map(int, read(device + "/dev").split(":"))   # e.g. 189:4
-    node = os.path.join(RUN, "adapter")
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    node = os.path.join(DEV, "bumble-uinput-adapter")
     if os.path.lexists(node):
         os.unlink(node)
     os.mknod(node, 0o600 | stat.S_IFCHR, os.makedev(major, minor))
