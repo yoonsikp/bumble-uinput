@@ -4,6 +4,7 @@ a keyboard or mouse (HID over GATT) decoded with its report map, written to an a
 uinput device.
 """
 import asyncio
+import json
 import os
 import struct
 import sys
@@ -378,10 +379,58 @@ def setup(device, keys_json):
         identity_address_type=PairingConfig.AddressType.RANDOM)
 
 
-async def serve(device, address, session):
-    """Connect to the device at ADDRESS and pass its reports on, until it disconnects."""
+def without_twin_replies(host):
+    """The patched RTL8723D firmware answers LE "enable encryption" (0x2019) twice: first tagged as
+    a vendor command (0xFC19), then properly. Bumble takes the first as the answer and then has
+    nowhere for the second. The vendor-tagged twin is dropped here; if no proper answer follows in
+    half a second, it's given on after all (as Bumble would have)."""
+    original = host.on_command_processed
+
+    def on_command_processed(event):
+        pending = host.pending_command
+        twin = pending and 0xFC00 | (pending.op_code & 0x3FF)   # the same command number, as a vendor one
+        if pending is not None and twin != pending.op_code and event.command_opcode == twin:
+            def late():
+                if host.pending_command is pending:
+                    original(event)
+            asyncio.get_running_loop().call_later(0.5, late)
+            return None
+        return original(event)
+    host.on_command_processed = on_command_processed
+
+
+def listen(gatt_client, inputs, callbacks, session):
+    """A listener on each input report handle in INPUTS ({handle: report ID}): the same callback
+    object for a handle every time (the subscription later adds it again: a set, no duplicate)."""
+    for handle, report_id in inputs.items():
+        if handle not in callbacks:
+            callbacks[handle] = reported(lambda data, report_id=report_id: session.report(report_id, data))
+        gatt_client.notification_subscribers.setdefault(handle, set()).add(callbacks[handle])
+
+
+def load_layout(path, address):
+    """The report map and input reports stored for ADDRESS, or None."""
+    try:
+        with open(path) as f:
+            layout = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if layout.get("address") != address:
+        return None
+    return bytes.fromhex(layout["report_map"]), {int(handle): report_id for handle, report_id in layout["inputs"].items()}
+
+
+async def serve(device, address, session, layout_path=None):
+    """Connect to the device at ADDRESS and pass its reports on, until it disconnects. With the
+    layout stored at LAYOUT_PATH (from the last connection), its reports are taken from the start:
+    a bonded keyboard sends them as soon as the link is encrypted (the key that woke it too)."""
     parameters = {hci.Phy.LE_1M: ConnectionParametersPreferences(supervision_timeout=SUPERVISION_TIMEOUT)}
     connection = await device.connect(address, connection_parameters_preferences=parameters, timeout=None)
+    gatt_client, callbacks = Peer(connection).gatt_client, {}
+    stored = load_layout(layout_path, address) if layout_path else None
+    if stored:
+        session.use(parse_report_map(stored[0]))
+        listen(gatt_client, stored[1], callbacks, session)
     if await device.keystore.get(str(connection.peer_address)):
         try:
             await connection.encrypt()
@@ -390,7 +439,7 @@ async def serve(device, address, session):
             await connection.pair()
     else:
         await connection.pair()
-    services = await Peer(connection).discover_service(HID_SERVICE)
+    services = await gatt_client.discover_service(HID_SERVICE)
     if not services:
         raise RuntimeError(f"{address} has no HID service")
     hid = services[0]
@@ -400,8 +449,8 @@ async def serve(device, address, session):
     report_map = hid.get_characteristics_by_uuid(REPORT_MAP)
     if not report_map:
         raise RuntimeError(f"{address} has no report map")
-    session.use(parse_report_map(await report_map[0].read_value()))
-    inputs = 0
+    report_map_value = await report_map[0].read_value()
+    inputs = {}
     for report in hid.get_characteristics_by_uuid(REPORT):
         await report.discover_descriptors()
         reference = report.get_descriptor(REPORT_REFERENCE)
@@ -409,10 +458,22 @@ async def serve(device, address, session):
             continue
         report_id, kind = (await reference.read_value())[:2]
         if kind == 1:   # an input report
-            await report.subscribe(reported(lambda data, report_id=report_id: session.report(report_id, data)))
-            inputs += 1
+            inputs[report.handle] = report_id
     if not inputs:
         raise RuntimeError(f"{address} has no input reports")
+    if stored != (report_map_value, inputs):   # new, or changed (e.g. its firmware): as it is now
+        for handle, callback in callbacks.items():
+            gatt_client.notification_subscribers.get(handle, set()).discard(callback)
+        callbacks.clear()
+        session.use(parse_report_map(report_map_value))
+        if layout_path:
+            with open(layout_path, "w") as f:
+                json.dump({"address": address, "report_map": report_map_value.hex(),
+                           "inputs": {str(handle): report_id for handle, report_id in inputs.items()}}, f)
+    listen(gatt_client, inputs, callbacks, session)
+    for report in hid.get_characteristics_by_uuid(REPORT):
+        if report.handle in inputs:   # turns notifications on (they may be on already, from the bond)
+            await gatt_client.subscribe(report, callbacks[report.handle])
     log(f"{address} connected")
     reason = []
     connection.on(connection.EVENT_DISCONNECTION, reason.append)
@@ -421,11 +482,11 @@ async def serve(device, address, session):
         log(f"{address} disconnected: {hci.HCI_Constant.error_name(reason[0])}")
 
 
-async def bridge(device, address, session):
+async def bridge(device, address, session, layout_path=None):
     """serve(), again after every disconnect or failed attempt."""
     while True:
         try:
-            await serve(device, address, session)
+            await serve(device, address, session, layout_path)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise   # we're being stopped
@@ -440,6 +501,7 @@ async def started(fd, state):
     """The adapter on FD, its firmware patched, as a powered Bumble device with its key store."""
     usb = transport(fd)
     host = Host(usb.source, usb.sink)
+    without_twin_replies(host)
     await host.reset(driver_factory=None)   # Bumble's own Realtek uploader stays out
     try:
         await patch_realtek(host)
@@ -457,7 +519,7 @@ async def serve_paired(device, out, state):
     if not os.path.exists(peer):
         log("nothing paired yet: /etc/init.d/bumble-uinput pair")
         await asyncio.Event().wait()
-    await bridge(device, open(peer).read().strip(), Session(out))
+    await bridge(device, open(peer).read().strip(), Session(out), os.path.join(state, "layout.json"))
 
 
 async def find_and_pair(device, state, seconds=60):

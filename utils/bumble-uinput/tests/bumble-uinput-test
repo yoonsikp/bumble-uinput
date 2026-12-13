@@ -8,7 +8,7 @@ is tested only as root with a user "bumble" (skipped otherwise).
   - pairing and serving a fake keyboard over Bumble's in-memory link
   - leaving the network and root
 """
-import asyncio, importlib.machinery, os, pwd, socket, struct, sys, tempfile
+import asyncio, importlib.machinery, json, os, pwd, socket, struct, sys, tempfile, types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = os.path.join(HERE, "..", "files")
@@ -249,11 +249,44 @@ async def bluetooth(state):
             released = []
             ok = await until(lambda: released.extend(pipe.events()) or (KEY, 30, 0) in released)
             check("disconnect: the held key comes up", ok, released)
+    connection = list(host.connections.values())[0]
+    layout = json.load(open(os.path.join(state, "layout.json")))
+    check("layout stored: the report map and the 3 input reports by handle",
+          layout["address"] == "FD:61:A3:24:92:FB" and bytes.fromhex(layout["report_map"]) == MAP and
+          sorted(layout["inputs"].values()) == [1, 2, 3], layout)
+    # (Bumble also puts the characteristic itself in the set; it only emits an event, not called with data)
+    counts = [sum(callable(s) for s in connection.gatt_client.notification_subscribers.get(int(h), ()))
+              for h in layout["inputs"]]
+    check("reconnected with the stored layout: one callback per input report", counts == [1, 1, 1], counts)
     task.cancel()
 
 
 with tempfile.TemporaryDirectory() as state:
     asyncio.run(asyncio.wait_for(bluetooth(state), 90))
+
+
+# ---- the firmware's twin replies ----
+async def twins():
+    got = []
+    host = types.SimpleNamespace(pending_command=types.SimpleNamespace(op_code=0x2019),
+                                 on_command_processed=lambda event: got.append(event.command_opcode))
+    bu.without_twin_replies(host)
+    host.on_command_processed(types.SimpleNamespace(command_opcode=0xFC19))
+    host.on_command_processed(types.SimpleNamespace(command_opcode=0x2019))
+    host.pending_command = None   # answered
+    await asyncio.sleep(0.7)
+    check("vendor-tagged twin (0xFC19) dropped, the real answer (0x2019) taken", got == [0x2019], got)
+    got.clear()
+    host.pending_command = types.SimpleNamespace(op_code=0x2019)
+    host.on_command_processed(types.SimpleNamespace(command_opcode=0xFC19))
+    await asyncio.sleep(0.7)
+    check("... and given on after all when no real answer follows", got == [0xFC19], got)
+    got.clear()
+    host.on_command_processed(types.SimpleNamespace(command_opcode=0x0C03))
+    check("other answers pass as they are", got == [0x0C03], got)
+
+
+asyncio.run(twins())
 
 
 # ---- leaving the network and root ----
