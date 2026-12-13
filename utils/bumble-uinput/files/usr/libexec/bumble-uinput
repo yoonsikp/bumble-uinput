@@ -5,13 +5,14 @@
   bumble-uinput pair   pair a keyboard or mouse in pairing mode (with the service stopped)
 
 This part runs as root, briefly: it creates the uinput device (its kernel name goes to
-/var/run/bumble-uinput/device, for the init script), opens the first USB Bluetooth adapter and
-drops its rights on that file (only its Bluetooth interfaces may be claimed, no kernel driver
-detached, no reset while another driver, e.g. the chip's Wi-Fi, holds an interface). Then it
-leaves the network (an empty network namespace) and becomes the user bumble; only after that is
-Bumble imported (/usr/lib/bumble-uinput), with just those two files. State in /etc/bumble-uinput.
+/var/run/bumble-uinput/device, for the init script), opens the first USB Bluetooth adapter (or
+the one chosen in /etc/config/bumble-uinput) and drops its rights on that file (only its
+Bluetooth interfaces may be claimed, no kernel driver detached, no reset while another driver,
+e.g. the chip's Wi-Fi, holds an interface). Then it leaves the network (an empty network
+namespace) and becomes the user bumble; only after that is Bumble imported
+(/usr/lib/bumble-uinput), with just those two files. State in /etc/bumble-uinput.
 """
-import asyncio, ctypes, fcntl, glob, json, os, pwd, secrets, stat, struct, sys, time
+import asyncio, ctypes, fcntl, glob, json, os, pwd, re, secrets, stat, struct, subprocess, sys, time
 
 STATE, RUN = "/etc/bumble-uinput", "/var/run/bumble-uinput"
 SYS, DEV = os.environ.get("SYS", "/sys"), os.environ.get("DEV", "/dev")   # other paths: tests
@@ -34,6 +35,14 @@ def read(path):
         return ""
 
 
+def uci(option):
+    """An option of OpenWrt's configuration, or "" (also where there's no uci, as in the tests)."""
+    try:
+        return subprocess.run(["uci", "-q", "get", option], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
 def uinput():
     """The uinput device NAME: all keys, 8 buttons, motion, wheels. -> its file, its kernel name"""
     fd = os.open("/dev/uinput", os.O_WRONLY | os.O_CLOEXEC)
@@ -48,12 +57,14 @@ def uinput():
     return fd, fcntl.ioctl(fd, UI_GET_SYSNAME, bytes(64)).split(b"\0")[0].decode()
 
 
-def adapter():
-    """The first USB Bluetooth adapter (an interface of class e0/01/01): its /sys folder and its
-    Bluetooth interfaces (class e0), or None."""
+def adapter(chosen=""):
+    """The first USB Bluetooth adapter (an interface of class e0/01/01), or the first one with the
+    id CHOSEN (vvvv:pppp): its /sys folder and its Bluetooth interfaces (class e0), or None."""
     for interface in sorted(glob.glob(SYS + "/bus/usb/devices/*:*")):
         if [read(f"{interface}/bInterface{x}") for x in ("Class", "SubClass", "Protocol")] == ["e0", "01", "01"]:
             device = interface.rsplit(":", 1)[0]
+            if chosen and f"{read(device + '/idVendor')}:{read(device + '/idProduct')}" != chosen:
+                continue
             numbers = {int(read(f"{i}/bInterfaceNumber"), 16) for i in glob.glob(device + ":*")
                        if read(f"{i}/bInterfaceClass") == "e0"}
             return device, numbers
@@ -64,10 +75,15 @@ def open_adapter():
     """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces.
     Opened through a device file of its own, made from the numbers in /sys: whatever is (or isn't)
     at /dev/bus/usb doesn't matter. In /dev: /tmp (and /var/run) are mounted nodev, a device file
-    there can't be opened."""
-    if not (found := adapter()):
-        print("bumble-uinput: waiting for a USB Bluetooth adapter", flush=True)
-        while not (found := adapter()):
+    there can't be opened. An id in the option adapter of /etc/config/bumble-uinput chooses one
+    (root's: not in STATE, which the user bumble can change)."""
+    chosen = uci("bumble-uinput.main.adapter").lower()
+    if chosen and not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", chosen):
+        sys.exit(f"bumble-uinput: /etc/config/bumble-uinput: adapter '{chosen}' isn't an id like 0bda:d723")
+    if not (found := adapter(chosen)):
+        what = f"the USB Bluetooth adapter {chosen}" if chosen else "a USB Bluetooth adapter"
+        print(f"bumble-uinput: waiting for {what}", flush=True)
+        while not (found := adapter(chosen)):
             time.sleep(2)
     device, numbers = found
     major, minor = map(int, read(device + "/dev").split(":"))   # e.g. 189:4

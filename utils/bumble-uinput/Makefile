@@ -22,6 +22,10 @@ define Package/bumble-uinput/description
  A Realtek chip on its ROM firmware gets its patch if it's installed (rtl8723d-bt-firmware).
 endef
 
+define Package/bumble-uinput/conffiles
+/etc/config/bumble-uinput
+endef
+
 Build/Compile:=
 
 define Package/bumble-uinput/install

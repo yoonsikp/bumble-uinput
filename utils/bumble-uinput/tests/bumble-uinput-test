@@ -142,14 +142,20 @@ with tempfile.TemporaryDirectory() as sys_dir:
     node("bus/usb/devices/1-3", busnum="1", devnum="4", dev="189:3")
     node("bus/usb/devices/1-3:1.0", bInterfaceClass="03", bInterfaceSubClass="01", bInterfaceProtocol="01",
          bInterfaceNumber="00")   # a keyboard: not it
-    node("bus/usb/devices/1-7", busnum="1", devnum="5", dev="189:4")
+    node("bus/usb/devices/1-7", busnum="1", devnum="5", dev="189:4", idVendor="0bda", idProduct="d723")
     for number, (cls, sub, proto) in {"00": ("e0", "01", "01"), "01": ("e0", "01", "01"),
                                       "02": ("ff", "ff", "ff")}.items():
         node(f"bus/usb/devices/1-7:1.{int(number)}", bInterfaceClass=cls, bInterfaceSubClass=sub,
              bInterfaceProtocol=proto, bInterfaceNumber=number)
+    node("bus/usb/devices/1-9", busnum="1", devnum="6", dev="189:5", idVendor="8087", idProduct="0026")
+    node("bus/usb/devices/1-9:1.0", bInterfaceClass="e0", bInterfaceSubClass="01", bInterfaceProtocol="01",
+         bInterfaceNumber="00")   # a laptop's own Intel AX201
     launcher.SYS = sys_dir
     check("the combo adapter: its /sys folder, only its Bluetooth interfaces (not the Wi-Fi one)",
           launcher.adapter() == (f"{sys_dir}/bus/usb/devices/1-7", {0, 1}), launcher.adapter())
+    check("the adapter chosen by its id (8087:0026), not the first one",
+          launcher.adapter("8087:0026") == (f"{sys_dir}/bus/usb/devices/1-9", {0}), launcher.adapter("8087:0026"))
+    check("a chosen adapter that isn't there: none", launcher.adapter("1234:5678") is None)
     if os.geteuid() == 0:   # its own device file, from 189:4 in /sys (here: no such USB device, so ENXIO/ENODEV)
         launcher.DEV = tempfile.mkdtemp()
         os.symlink("/nowhere", os.path.join(launcher.DEV, "bumble-uinput-adapter"))   # a leftover in the way

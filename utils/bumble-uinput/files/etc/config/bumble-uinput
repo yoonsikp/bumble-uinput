@@ -1,0 +1,3 @@
+config bumble-uinput 'main'
+	# The adapter to use, as lsusb shows it (e.g. 0bda:d723); unset: the first one found
+	option adapter ''

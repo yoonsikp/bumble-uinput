@@ -100,7 +100,7 @@ The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
 ```
 
 ## How it's confined
-The launcher runs as root, briefly: it creates the uinput device, opens the first USB Bluetooth
+The launcher runs as root, briefly: it creates the uinput device, opens the USB Bluetooth
 adapter's raw USB file and drops its rights on it (`USBDEVFS_DROP_PRIVILEGES`: only its Bluetooth
 interfaces may be claimed; no kernel driver detached, no reset while another driver, e.g. the
 chip's Wi-Fi, holds an interface). Then it leaves the network (an empty network namespace),
@@ -114,6 +114,15 @@ controller, as with any Bluetooth stack.
 Any USB adapter that works without firmware. A Realtek chip on its ROM gets its patch first
 (uploaded as Linux's btrtl does it), if the firmware package is installed. Tested: RTL8723DU
 (`0bda:d723`).
+
+The first adapter found is used. To use another one (e.g. a dongle, not a laptop's own), give
+its id as `lsusb` shows it:
+```
+uci set bumble-uinput.main.adapter=0bda:d723
+uci commit bumble-uinput
+/etc/init.d/bumble-uinput restart
+```
+(In root's `/etc/config`, not `/etc/bumble-uinput`: that's the confined user's.)
 
 ## Tests
 ```
