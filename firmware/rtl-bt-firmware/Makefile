@@ -1,6 +1,6 @@
 include $(TOPDIR)/rules.mk
 
-PKG_NAME:=rtl8723d-bt-firmware
+PKG_NAME:=rtl-bt-firmware
 # The linux-firmware release OpenWrt packages (package/firmware/linux-firmware): the same download
 PKG_VERSION:=20260221
 PKG_RELEASE:=1
@@ -11,30 +11,30 @@ PKG_LICENSE_FILES:=LICENCE.rtlwifi_firmware.txt
 
 include $(INCLUDE_DIR)/package.mk
 
-define Package/rtl8723d-bt-firmware
+define Package/rtl-bt-firmware
   SECTION:=firmware
   CATEGORY:=Firmware
-  TITLE:=RealTek RTL8723D Bluetooth firmware (patch and config, for bumble-uinput)
+  TITLE:=RealTek USB Bluetooth firmware (patches and configs, for bumble-uinput)
   LICENSE:=Redistributable
   PKGARCH:=all
 endef
 
-# Only these files out of the release
+# Only rtl_bt/ out of the release
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	tar -xJf $(DL_DIR)/$(PKG_SOURCE) -C $(PKG_BUILD_DIR) --strip-components=1 \
-		linux-firmware-$(PKG_VERSION)/rtl_bt/rtl8723d_fw.bin linux-firmware-$(PKG_VERSION)/rtl_bt/rtl8821c_config.bin \
+		linux-firmware-$(PKG_VERSION)/rtl_bt linux-firmware-$(PKG_VERSION)/WHENCE \
 		linux-firmware-$(PKG_VERSION)/LICENCE.rtlwifi_firmware.txt
 endef
 
 Build/Compile:=
 
-define Package/rtl8723d-bt-firmware/install
+define Package/rtl-bt-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/rtl_bt
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rtl_bt/rtl8723d_fw.bin $(PKG_BUILD_DIR)/rtl_bt/rtl8821c_config.bin \
-		$(1)/lib/firmware/rtl_bt/
-	# linked as linux-firmware's WHENCE does: the 8723D's config is the 8821C's
-	$(LN) rtl8821c_config.bin $(1)/lib/firmware/rtl_bt/rtl8723d_config.bin
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rtl_bt/*.bin $(1)/lib/firmware/rtl_bt/
+	# and the links WHENCE lists (e.g. the 8723D's config is the 8821C's)
+	grep '^Link: rtl_bt/' $(PKG_BUILD_DIR)/WHENCE | while read -r _ link _ target; do \
+		$(LN) "$$$$target" "$(1)/lib/firmware/$$$$link"; done
 endef
 
-$(eval $(call BuildPackage,rtl8723d-bt-firmware))
+$(eval $(call BuildPackage,rtl-bt-firmware))
