@@ -122,10 +122,22 @@ def main(mode):
     confine()
     sys.path.insert(0, "/usr/lib/bumble-uinput")
     import bumble_uinput
-    if mode == "run":
-        asyncio.run(bumble_uinput.run(fd, uinput_fd, STATE))
-    else:
-        asyncio.run(bumble_uinput.pair(fd, STATE))
+    # Ends with os._exit: no clean-up of the adapter (see bumble_uinput.run); the kernel does it
+    code = 0
+    try:
+        if mode == "run":
+            asyncio.run(bumble_uinput.run(fd, uinput_fd, STATE))
+        else:
+            asyncio.run(bumble_uinput.pair(fd, STATE))
+    except KeyboardInterrupt:
+        code = 130
+    except SystemExit as stop:
+        if stop.code not in (None, 0):
+            print(stop.code if isinstance(stop.code, str) else f"exit {stop.code}", file=sys.stderr)
+            code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":

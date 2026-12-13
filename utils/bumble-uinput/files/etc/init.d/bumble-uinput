@@ -34,7 +34,7 @@ service_stopped() {
 }
 
 pair() {
-	stop
+	stop 2>/dev/null   # (ubus says "Command failed: Not found" if it wasn't running)
 	"$PROG" pair
 	start
 }

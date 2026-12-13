@@ -550,14 +550,14 @@ async def find_and_pair(device, state, seconds=60):
     await connection.disconnect()
 
 
+# The transport is never closed: usb1 fails closing a device opened from a file (wrapSysDevice), and
+# there's no need: the kernel releases its interfaces with the process's files (the launcher exits).
 async def run(fd, uinput_fd, state):
     """The service, on the adapter's file FD and the uinput device's UINPUT_FD."""
-    usb, device = await started(fd, state)
-    async with usb:
-        await serve_paired(device, Uinput(uinput_fd), state)
+    _, device = await started(fd, state)
+    await serve_paired(device, Uinput(uinput_fd), state)
 
 
 async def pair(fd, state):
-    usb, device = await started(fd, state)
-    async with usb:
-        await find_and_pair(device, state)
+    _, device = await started(fd, state)
+    await find_and_pair(device, state)
