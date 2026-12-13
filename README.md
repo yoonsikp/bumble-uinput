@@ -34,6 +34,71 @@ uci commit d0
 /etc/init.d/d0 restart
 ```
 
+## States
+The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
+```
+ procd starts it (at boot, and again whenever it exits)
+   |
+   v
+ uinput device created, its name in /var/run/bumble-uinput/device
+   |                      (the init script waits up to 5 s for it, then d0 can start)
+   v
+ waiting for a USB Bluetooth adapter
+   | found
+   v
+ confined: adapter file with dropped rights, no network, user bumble
+   |
+   v
+ reset, and a Realtek chip on its ROM gets its patch
+   |
+   +-- no /etc/bumble-uinput/peer --> waits until stopped (see pair, below)
+   |
+   v paired
+ connecting (no time limit), <------------------------------------+
+ already listening with the stored layout, if any                 |
+   |                         |                                    |
+   | keys stored             | no keys                            |
+   v                         v                                    |
+ encrypting --refused--> pairing   (refused: it forgot the keys,  |
+   |                         |                                    |
+   | encrypted               | paired   e.g. paired elsewhere)    |
+   v                         v                                    |
+ reading: HID service, report map, input reports (layout stored)  |
+   |                                                              |
+   v                                                              |
+ serving: reports to the uinput device                            |
+   |                                                              |
+   | disconnected                                                 |
+   v                                                              |
+ wait 1 s --------------------------------------------------------+
+   ^
+   | (also when connecting, encrypting, pairing or reading fails)
+```
+
+`/etc/init.d/bumble-uinput pair`:
+```
+ service stopped (its device file removed)
+   |
+   v
+ adapter opened, confined, firmware (as above, no uinput device)
+   |
+   v
+ scanning (60 s): keyboards and mice in pairing mode listed as found
+   |                                       |
+   | its number typed                      | 60 s, nothing chosen
+   | (without a terminal: the first found) |
+   v                                       |
+ pairing: type the passkey on it ---failed-+
+   |                                       |
+   | paired                                |
+   v                                       |
+ address in /etc/bumble-uinput/peer,       |
+ keys in keys.json                         |
+   |                                       |
+   v                                       v
+ service started again <-------------------+
+```
+
 ## How it's confined
 The launcher runs as root, briefly: it creates the uinput device, opens the first USB Bluetooth
 adapter's raw USB file and drops its rights on it (`USBDEVFS_DROP_PRIVILEGES`: only its Bluetooth
