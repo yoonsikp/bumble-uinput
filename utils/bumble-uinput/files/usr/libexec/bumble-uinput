@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+"""bumble-uinput: a Bluetooth LE keyboard or mouse as a uinput device (d0 gets it like a built-in one).
+
+  bumble-uinput run    the service (/etc/init.d/bumble-uinput)
+  bumble-uinput pair   pair a keyboard or mouse in pairing mode (with the service stopped)
+
+This part runs as root, briefly: it creates the uinput device (its kernel name goes to
+/var/run/bumble-uinput/device, which d0-devices trusts), opens the first USB Bluetooth adapter and
+drops its rights on that file (only its Bluetooth interfaces may be claimed, no kernel driver
+detached, no reset while another driver, e.g. the chip's Wi-Fi, holds an interface). Then it
+leaves the network (an empty network namespace) and becomes the user bumble; only after that is
+Bumble imported (/usr/lib/bumble-uinput), with just those two files. State in /etc/bumble-uinput.
+"""
+import asyncio, ctypes, fcntl, glob, json, os, pwd, secrets, struct, sys, time
+
+STATE, RUN = "/etc/bumble-uinput", "/var/run/bumble-uinput"
+SYS = os.environ.get("SYS", "/sys")   # another path: tests
+USER, NAME = "bumble", "bumble-uinput"
+
+# linux/uinput.h, linux/input-event-codes.h, linux/usbdevice_fs.h, linux/prctl.h
+UI_DEV_CREATE, UI_DEV_SETUP, UI_GET_SYSNAME = 0x5501, 0x405C5503, 0x8040552C
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+EV_KEY, EV_REL, BUS_VIRTUAL, BTN_LEFT = 1, 2, 0x06, 0x110
+RELS = (0, 1, 6, 8, 0x0B, 0x0C)   # X, Y, horizontal wheel, wheel, and both wheels in high resolution
+USBDEVFS_DROP_PRIVILEGES = 0x4004551E
+PR_SET_NO_NEW_PRIVS = 38
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def uinput():
+    """The uinput device NAME: all keys, 8 buttons, motion, wheels. -> its file, its kernel name"""
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_CLOEXEC)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_REL)
+    for code in [*range(1, 256), *range(BTN_LEFT, BTN_LEFT + 8)]:
+        fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+    for code in RELS:
+        fcntl.ioctl(fd, UI_SET_RELBIT, code)
+    fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("4H80sI", BUS_VIRTUAL, 0, 0, 1, NAME.encode(), 0))
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    return fd, fcntl.ioctl(fd, UI_GET_SYSNAME, bytes(64)).split(b"\0")[0].decode()
+
+
+def adapter():
+    """The first USB Bluetooth adapter (an interface of class e0/01/01): its raw USB file and its
+    Bluetooth interfaces (class e0), or None."""
+    for interface in sorted(glob.glob(SYS + "/bus/usb/devices/*:*")):
+        if [read(f"{interface}/bInterface{x}") for x in ("Class", "SubClass", "Protocol")] == ["e0", "01", "01"]:
+            device = interface.rsplit(":", 1)[0]
+            numbers = {int(read(f"{i}/bInterfaceNumber"), 16) for i in glob.glob(device + ":*")
+                       if read(f"{i}/bInterfaceClass") == "e0"}
+            return f"/dev/bus/usb/{int(read(device + '/busnum')):03d}/{int(read(device + '/devnum')):03d}", numbers
+    return None
+
+
+def open_adapter():
+    """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces."""
+    # waits for one to be plugged in, and for its device file (made by procd's hotplug, just after)
+    while not (found := adapter()) or not os.path.exists(found[0]):
+        time.sleep(2)
+    path, numbers = found
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    fcntl.ioctl(fd, USBDEVFS_DROP_PRIVILEGES, struct.pack("I", sum(1 << n for n in numbers)))
+    print(f"bumble-uinput: adapter {path}, interfaces {sorted(numbers)}", flush=True)
+    return fd
+
+
+def own_state():
+    """STATE, the bumble user's: Bumble's random static address (made once), the keys, the peer."""
+    user = pwd.getpwnam(USER)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    config = os.path.join(STATE, "device.json")
+    if not os.path.exists(config):
+        address = bytearray(secrets.token_bytes(6))
+        address[0] |= 0xC0   # random static: the two top bits set
+        with open(config, "w") as f:
+            json.dump({"name": NAME, "address": ":".join(f"{b:02X}" for b in address)}, f)
+    for path in [STATE, *glob.glob(STATE + "/*")]:
+        os.chown(path, user.pw_uid, user.pw_gid)
+
+
+def confine():
+    """Leave the network and root: the user bumble, which can't regain anything."""
+    os.unshare(os.CLONE_NEWNET)
+    user = pwd.getpwnam(USER)
+    os.setgroups([])
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        sys.exit(f"bumble-uinput: no_new_privs refused: {os.strerror(ctypes.get_errno())}")
+    os.chdir(STATE)
+
+
+def main(mode):
+    own_state()
+    if mode == "run":
+        uinput_fd, sysname = uinput()
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        with open(os.path.join(RUN, "device"), "w") as f:
+            f.write(sysname + "\n")
+        print(f"bumble-uinput: uinput device {NAME} ({sysname})", flush=True)
+    fd = open_adapter()
+    confine()
+    sys.path.insert(0, "/usr/lib/bumble-uinput")
+    import bumble_uinput
+    if mode == "run":
+        asyncio.run(bumble_uinput.run(fd, uinput_fd, STATE))
+    else:
+        asyncio.run(bumble_uinput.pair(fd, STATE))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("run", "pair"):
+        sys.exit(__doc__.split("\n\n")[1])
+    main(sys.argv[1])

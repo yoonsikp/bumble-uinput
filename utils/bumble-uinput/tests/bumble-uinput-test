@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Tests for bumble-uinput. Needs a Python with Bumble (pip install bumble); the privilege drop
+is tested only as root with a user "bumble" (skipped otherwise).
+
+  - the report map decoder and what reaches the uinput device (read back from a pipe)
+  - the firmware pieces against Linux's btrtl numbering
+  - finding the adapter in a /sys tree
+  - pairing and serving a fake keyboard over Bumble's in-memory link
+  - leaving the network and root
+"""
+import asyncio, importlib.machinery, os, pwd, socket, struct, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FILES = os.path.join(HERE, "..", "files")
+sys.path.insert(0, os.path.join(FILES, "usr/lib/bumble-uinput"))
+try:
+    import bumble_uinput as bu
+except ImportError as error:
+    sys.exit(f"needs Bumble ({error})")
+launcher = importlib.machinery.SourceFileLoader(
+    "launcher", os.path.join(FILES, "usr/libexec/bumble-uinput")).load_module()
+
+from bumble import gatt
+from bumble.att import Attribute
+from bumble.controller import Controller
+from bumble.core import AdvertisingData
+from bumble.device import Device
+from bumble.hci import Address
+from bumble.host import Host
+from bumble.link import LocalLink
+from bumble.pairing import PairingConfig, PairingDelegate
+from bumble.transport.common import AsyncPipeSink
+
+failed = 0
+
+
+def check(what, ok, detail=""):
+    global failed
+    failed += not ok
+    print("ok  " if ok else "FAIL", what, "" if ok else detail)
+
+
+# Report descriptors like a TrackPoint keyboard's: keyboard (1), pointer with 12-bit X/Y, wheel and
+# horizontal wheel (2), consumer keys (3)
+MAP = bytes.fromhex(
+    "05010906a101850105071 9e029e715002501750195088102950175088101950675081500256505071900296581 00c0"
+    "05010902a10185020901a10005091901290315002501950375018102950175058103"
+    "0501093009311601f826ff07750c950281060938158125 7f750895018106050c0a380295018106c0c0"
+    "050c0901a101850315002 6ff0319002aff03751095018100c0".replace(" ", ""))
+EV = struct.Struct("llHHi")
+
+
+class Pipe:
+    """A uinput file stand-in: what bu.Uinput writes, read back as (type, code, value)."""
+
+    def __init__(self):
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.r, False)
+
+    def events(self):
+        try:
+            data = os.read(self.r, 1 << 16)
+        except BlockingIOError:
+            return []
+        return [EV.unpack_from(data, i)[2:] for i in range(0, len(data), EV.size)]
+
+
+SYN = (0, 0, 0)
+KEY, REL = 1, 2
+
+# ---- decoding, and what reaches uinput ----
+reports = bu.parse_report_map(MAP)
+check("report map: IDs 1, 2, 3", sorted(reports) == [1, 2, 3], sorted(reports))
+check("Shift+h", bu.decode(reports[1], bytes([2, 0, 0x0B, 0, 0, 0, 0, 0])) == ({(7, 0xE1), (7, 0x0B)}, {}))
+check("too many keys: nothing", bu.decode(reports[1], bytes([0, 0, 1, 1, 1, 1, 1, 1])) is None)
+check("12-bit X -2047", bu.decode(reports[2], bytes([0, 0x01, 0x08, 0, 0, 0]))[1][(1, 0x30)] == -2047)
+
+pipe = Pipe()
+session = bu.Session(bu.Uinput(pipe.w))
+session.use(reports)
+session.report(1, bytes([2, 0, 0x0B, 0, 0, 0, 0, 0]))
+session.report(3, bytes([0xE9, 0]))
+session.report(1, bytes(8))
+session.report(3, bytes(2))
+check("keys, modifier first, and a media key; each followed by SYN_REPORT", pipe.events() == [
+    (KEY, 42, 1), SYN, (KEY, 35, 1), SYN, (KEY, 115, 1), SYN,
+    (KEY, 35, 0), SYN, (KEY, 42, 0), SYN, (KEY, 115, 0), SYN])
+session.report(2, bytes([1, 0x05, 0xB0, 0xFF, 0x01, 0]))   # left, X +5, Y -5, wheel +1
+check("one pointer report: motion, button, wheel in one frame", pipe.events() == [
+    (REL, 0, 5), (REL, 1, -5), (REL, 0x0B, 120), (REL, 8, 1), (KEY, 0x110, 1), SYN])
+session.report(2, bytes(6))
+pipe.events()
+session.report(2, bytes([4, 0, 0, 0, 0, 0]))
+session.report(2, bytes([4, 0, 0, 0, 0xFF, 0]))
+session.report(2, bytes(6))
+check("middle + wheel: scrolls down, no middle click", pipe.events() == [(REL, 0x0B, -120), (REL, 8, -1), SYN])
+session.report(2, bytes([4, 0, 0, 0, 0, 0]))
+session.report(2, bytes(6))
+check("middle alone: a click on release", pipe.events() == [(KEY, 0x112, 1), (KEY, 0x112, 0), SYN])
+out = bu.Uinput(pipe.w)
+for _ in range(11):
+    out.scroll(-10, 0)
+    out.frame()
+events = pipe.events()
+check("scrolling in small steps: a classic wheel notch every 120", events.count((REL, 8, -1)) == 0 and
+      [e for e in events if e[1] == 0x0B] == [(REL, 0x0B, -10)] * 11)
+out.scroll(-10, 0)
+out.frame()
+check("... the 12th step completes the notch", (REL, 8, -1) in pipe.events())
+session.report(1, bytes([0, 0, 4, 0, 0, 0, 0, 0]))
+session.report(2, bytes([1, 0, 0, 0, 0, 0]))
+pipe.events()
+session.release()
+check("release: held key and button come up", pipe.events() == [(KEY, 30, 0), SYN, (KEY, 0x110, 0), SYN])
+
+
+# ---- firmware pieces ----
+def linux(length):   # btrtl.c rtl_download_firmware, transcribed: (index, length) per piece
+    out, j, count = [], 0, length // 252 + 1
+    for i in range(count):
+        index, j = j, j + 1
+        if index == 0x7F:
+            j = 1
+        size = 252
+        if i == count - 1:
+            index, size = index | 0x80, length % 252
+        out.append((index, size))
+    return out
+
+
+for length in (33266, 252 * 130, 100):
+    check(f"firmware of {length} bytes: pieces as Linux sends them",
+          [(i, len(d)) for i, d in bu.pieces(bytes(length))] == linux(length))
+
+# ---- the adapter in /sys ----
+with tempfile.TemporaryDirectory() as sys_dir:
+    def node(path, **files):
+        os.makedirs(os.path.join(sys_dir, path), exist_ok=True)
+        for name, value in files.items():
+            with open(os.path.join(sys_dir, path, name), "w") as f:
+                f.write(value + "\n")
+    node("bus/usb/devices/1-3", busnum="1", devnum="4")
+    node("bus/usb/devices/1-3:1.0", bInterfaceClass="03", bInterfaceSubClass="01", bInterfaceProtocol="01",
+         bInterfaceNumber="00")   # a keyboard: not it
+    node("bus/usb/devices/1-7", busnum="1", devnum="5")
+    for number, (cls, sub, proto) in {"00": ("e0", "01", "01"), "01": ("e0", "01", "01"),
+                                      "02": ("ff", "ff", "ff")}.items():
+        node(f"bus/usb/devices/1-7:1.{int(number)}", bInterfaceClass=cls, bInterfaceSubClass=sub,
+             bInterfaceProtocol=proto, bInterfaceNumber=number)
+    launcher.SYS = sys_dir
+    check("the combo adapter: its raw USB file, only its Bluetooth interfaces (not the Wi-Fi one)",
+          launcher.adapter() == ("/dev/bus/usb/001/005", {0, 1}), launcher.adapter())
+
+
+# ---- pairing and serving, over Bumble's in-memory link ----
+class Typed(PairingDelegate):   # the keyboard: types the passkey bumble-uinput shows
+    shown = {}
+
+    def __init__(self):
+        super().__init__(io_capability=PairingDelegate.KEYBOARD_INPUT_ONLY)
+
+    async def get_number(self):
+        while "n" not in Typed.shown:
+            await asyncio.sleep(0.01)
+        return Typed.shown.pop("n")
+
+
+class Shown(bu.Passkey):
+    async def display_number(self, number, digits):
+        Typed.shown["n"] = number
+        await super().display_number(number, digits)
+
+
+def device(name, address, controller):
+    return Device(name=name, address=Address(address), host=Host(controller, AsyncPipeSink(controller)))
+
+
+def report(report_id, kind, value):
+    reference = gatt.Descriptor(bu.REPORT_REFERENCE, Attribute.READ_REQUIRES_ENCRYPTION, bytes([report_id, kind]))
+    props = gatt.Characteristic.READ | (gatt.Characteristic.NOTIFY if kind == 1 else gatt.Characteristic.WRITE)
+    return gatt.Characteristic(bu.REPORT, props, Attribute.READ_REQUIRES_ENCRYPTION | Attribute.WRITE_REQUIRES_ENCRYPTION,
+                               value, descriptors=[reference])
+
+
+async def until(condition, timeout=10):
+    for _ in range(timeout * 20):
+        if condition():
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def bluetooth(state):
+    link = LocalLink()
+    c1, c2 = Controller("C1", link=link), Controller("C2", link=link)
+    host = device("bumble-uinput", "C0:DE:00:00:00:02", c1)
+    kb = device("TrackPoint Keyboard II", "FD:61:A3:24:92:FB", c2)
+    enc = Attribute.READ_REQUIRES_ENCRYPTION
+    modes = []
+    mode = gatt.Characteristic(bu.PROTOCOL_MODE, gatt.Characteristic.READ | gatt.Characteristic.WRITE_WITHOUT_RESPONSE,
+                               enc | Attribute.WRITE_REQUIRES_ENCRYPTION,
+                               gatt.CharacteristicValue(read=lambda c: b"\x01", write=lambda c, v: modes.append(bytes(v))))
+    keys, pointer = report(1, 1, bytes(8)), report(2, 1, bytes(6))
+    kb.add_service(gatt.Service(bu.HID_SERVICE, [mode, gatt.Characteristic(bu.REPORT_MAP, gatt.Characteristic.READ, enc, MAP),
+                                                 keys, report(1, 2, bytes(1)), pointer, report(3, 1, bytes(2))]))
+    kb.pairing_config_factory = lambda c: PairingConfig(sc=True, mitm=True, bonding=True, delegate=Typed())
+    await host.power_on()
+    await kb.power_on()
+    bu.setup(host, os.path.join(state, "keys.json"))
+    factory = host.pairing_config_factory
+
+    def shown(connection):
+        config = factory(connection)
+        config.delegate = Shown()
+        return config
+    host.pairing_config_factory = shown
+    data = bytes(AdvertisingData([(AdvertisingData.FLAGS, bytes([0x06])),
+                                  (AdvertisingData.COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS, bytes(bu.HID_SERVICE)),
+                                  (AdvertisingData.COMPLETE_LOCAL_NAME, b"TrackPoint Keyboard II")]))
+    await kb.start_advertising(advertising_data=data, auto_restart=True)
+
+    await bu.find_and_pair(host, state, seconds=10)
+    peer = open(os.path.join(state, "peer")).read().strip()
+    check("pairing: found by its HID service, passkey typed, remembered", peer == "FD:61:A3:24:92:FB", peer)
+    check("pairing: the keyboard stored our random address as identity",
+          [name for name, _ in await kb.keystore.get_all()] == ["C0:DE:00:00:00:02"])
+
+    pipe = Pipe()
+    task = asyncio.ensure_future(bu.serve_paired(host, bu.Uinput(pipe.w), state))
+    for round in (1, 2):
+        await until(lambda: len(modes) == round)
+        await asyncio.sleep(1)
+        pipe.events()
+        await kb.notify_subscribers(keys, bytes([2, 0, 0x0B, 0, 0, 0, 0, 0]))
+        await kb.notify_subscribers(keys, bytes(8))
+        await kb.notify_subscribers(pointer, bytes([1, 0x05, 0xB0, 0xFF, 0, 0]))
+        await kb.notify_subscribers(pointer, bytes(6))
+        got = []
+        await until(lambda: got.extend(pipe.events()) or len(got) >= 11)
+        check(f"serving (connection {round}): protocol mode 01, Shift+h and a click reach uinput",
+              modes[-1] == b"\x01" and got == [(KEY, 42, 1), SYN, (KEY, 35, 1), SYN, (KEY, 35, 0), SYN, (KEY, 42, 0), SYN,
+                                              (REL, 0, 5), (REL, 1, -5), (KEY, 0x110, 1), SYN, (KEY, 0x110, 0), SYN][:len(got)]
+              and len(got) >= 11, got)
+        if round == 1:
+            await kb.notify_subscribers(keys, bytes([0, 0, 4, 0, 0, 0, 0, 0]))
+            await until(lambda: False, 1)
+            pipe.events()
+            await list(kb.connections.values())[0].disconnect()
+            released = []
+            ok = await until(lambda: released.extend(pipe.events()) or (KEY, 30, 0) in released)
+            check("disconnect: the held key comes up", ok, released)
+    task.cancel()
+
+
+with tempfile.TemporaryDirectory() as state:
+    asyncio.run(asyncio.wait_for(bluetooth(state), 90))
+
+
+# ---- leaving the network and root ----
+try:
+    user = pwd.getpwnam("bumble")
+except KeyError:
+    user = None
+if os.geteuid() != 0 or user is None:
+    print("skip  leaving the network and root (needs root and a user bumble)")
+else:
+    secret = tempfile.NamedTemporaryFile(delete=False)
+    os.chmod(secret.name, 0o600)
+    read_end, write_end = os.pipe()
+    if os.fork() == 0:
+        launcher.STATE = tempfile.mkdtemp()
+        os.chown(launcher.STATE, user.pw_uid, user.pw_gid)
+        launcher.confine()
+        results = [os.getuid() == user.pw_uid and os.getgid() == user.pw_gid and os.getgroups() == []]
+        results.append("NoNewPrivs:\t1" in open("/proc/self/status").read())
+        try:
+            socket.create_connection(("1.1.1.1", 53), timeout=2)
+            results.append(False)
+        except OSError:
+            results.append(True)
+        try:
+            open(secret.name).read()
+            results.append(False)
+        except PermissionError:
+            results.append(True)
+        try:
+            os.setuid(0)
+            results.append(False)
+        except PermissionError:
+            results.append(True)
+        os.write(write_end, bytes(results))
+        os._exit(0)
+    os.close(write_end)
+    os.wait()
+    results = list(os.read(read_end, 16))
+    os.unlink(secret.name)
+    for name, ok in zip(("runs as bumble, no extra groups", "no_new_privs set", "no network",
+                         "root's files refused", "can't become root again"), results):
+        check(f"confined: {name}", ok)
+
+print("ALL OK" if not failed else f"{failed} FAILED")
+sys.exit(1 if failed else 0)
