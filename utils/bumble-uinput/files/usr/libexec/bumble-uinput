@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""bumble-uinput: a Bluetooth LE keyboard or mouse as a uinput device (d0 gets it like a built-in one).
+"""bumble-uinput: a Bluetooth LE keyboard or mouse as a uinput device.
 
   bumble-uinput run    the service (/etc/init.d/bumble-uinput)
   bumble-uinput pair   pair a keyboard or mouse in pairing mode (with the service stopped)

@@ -17,7 +17,7 @@ endef
 
 define Package/bumble-uinput/description
  Pair once with /etc/init.d/bumble-uinput pair; from then on the keyboard or mouse is a uinput
- device that d0 takes like a built-in one. Bumble (the Bluetooth host stack, in Python) runs as
+ device (superwrt's d0 takes it with all_inputs 1). Bumble (the Bluetooth host stack, in Python) runs as
  the user bumble, without network, on the adapter's raw USB file opened with dropped rights.
  A Realtek chip on its ROM firmware gets its patch if it's installed (rtl8723d-bt-firmware).
 endef
