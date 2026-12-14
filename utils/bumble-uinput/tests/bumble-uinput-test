@@ -8,7 +8,7 @@ is tested only as root with a user "bumble" (skipped otherwise).
   - pairing and serving a fake keyboard over Bumble's in-memory link
   - leaving the network and root
 """
-import asyncio, importlib.machinery, json, os, pwd, socket, struct, sys, tempfile, types
+import asyncio, contextlib, importlib.machinery, io, json, os, pwd, socket, struct, subprocess, sys, tempfile, types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = os.path.join(HERE, "..", "files")
@@ -324,7 +324,7 @@ with tempfile.TemporaryDirectory() as state:
 # ---- the firmware's twin replies ----
 async def twins():
     got = []
-    host = types.SimpleNamespace(pending_command=types.SimpleNamespace(op_code=0x2019),
+    host = types.SimpleNamespace(pending_command=types.SimpleNamespace(op_code=0x2019), pending_response=object(),
                                  on_command_processed=lambda event: got.append(event.command_opcode))
     bu.without_twin_replies(host)
     host.on_command_processed(types.SimpleNamespace(command_opcode=0xFC19))
@@ -340,9 +340,112 @@ async def twins():
     got.clear()
     host.on_command_processed(types.SimpleNamespace(command_opcode=0x0C03))
     check("other answers pass as they are", got == [0x0C03], got)
+    got.clear()
+    host.pending_command, host.pending_response = None, None   # an answer nobody waits for
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        for _ in range(2):
+            host.on_command_processed(types.SimpleNamespace(command_opcode=0xFC1A))
+    check("an answer nobody waits for: named once, and still passed on (Bumble frees its command credit)",
+          out.getvalue().count("command 0xfc1a") == 1 and got == [0xFC1A] * 2, (out.getvalue(), got))
 
 
 asyncio.run(twins())
+
+
+# ---- not paired: nothing runs ----
+def init_script(paired):
+    """What /etc/init.d/bumble-uinput's start_service and service_started do, with procd stubbed."""
+    with tempfile.TemporaryDirectory() as folder:
+        peer = os.path.join(folder, "peer")
+        if paired:
+            with open(peer, "w") as f:
+                f.write("F1:00:00:00:00:01\n")
+        script = open(os.path.join(FILES, "etc/init.d/bumble-uinput")).read().replace("/etc/bumble-uinput/peer", peer)
+        stubs = ("extra_command() { :; }; logger() { echo \"logger $*\"; }; procd_open_instance() { echo instance; }; "
+                 "procd_set_param() { :; }; procd_close_instance() { :; }; sleep() { echo sleep; }\n")
+        return subprocess.run(["sh", "-c", stubs + script + "\nstart_service; service_started"],
+                              capture_output=True, text=True).stdout
+
+
+out = init_script(paired=False)
+check("init script, not paired: no process started, no wait, a hint in the log",
+      "instance" not in out and "sleep" not in out and "not paired" in out, out)
+out = init_script(paired=True)
+check("init script, paired: the process started (and the wait for its device)",
+      "instance" in out and "sleep" in out, out)
+
+
+def untouched(*args):
+    raise AssertionError("touched")
+
+
+saved = launcher.STATE, launcher.open_adapter, launcher.uinput
+launcher.STATE, launcher.open_adapter, launcher.uinput = tempfile.mkdtemp(), untouched, untouched
+try:
+    launcher.main("run")
+    check("launcher run, not paired: refuses before anything", False, "ran")
+except SystemExit as stop:
+    check("launcher run, not paired: refuses before the uinput device and the adapter",
+          "not paired" in str(stop.code) and os.listdir(launcher.STATE) == [], stop.code)
+launcher.STATE, launcher.open_adapter, launcher.uinput = saved
+
+
+# ---- pairing: the keyboard hangs up ----
+class Ad:   # an advertisement: a keyboard in pairing mode
+    address, is_connectable = "F1:00:00:00:00:01", True
+    data = {AdvertisingData.COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS: [bu.HID_SERVICE],
+            AdvertisingData.COMPLETE_LOCAL_NAME: "Keyboard One"}
+
+
+class HangsUp:   # Bumble's connection when the keyboard disconnects during pairing
+    async def pair(self):
+        raise asyncio.CancelledError("abort: disconnection event occurred")
+
+
+class Scanner:
+    EVENT_ADVERTISEMENT = "advertisement"
+
+    def on(self, event, handler):
+        self.handler = handler
+
+    async def start_scanning(self):
+        self.handler(Ad())
+
+    async def stop_scanning(self):
+        pass
+
+    async def connect(self, address, **options):
+        self.options = options
+        return HangsUp()
+
+
+state = tempfile.mkdtemp()
+try:
+    asyncio.run(bu.find_and_pair(Scanner(), state, seconds=5, interactive=False))
+    check("pairing, the keyboard hangs up: a clear message", False, "paired?")
+except SystemExit as stop:
+    check("pairing, the keyboard hangs up: a clear message, nothing remembered",
+          "disconnected during pairing" in str(stop.code) and os.listdir(state) == [], stop.code)
+
+
+# ---- lighter on the radio ----
+class Refuses(Scanner):
+    async def connect(self, address, **options):
+        self.options = options
+        raise RuntimeError("stop here")
+
+
+scanner = Refuses()
+try:
+    asyncio.run(bu.serve(scanner, "F1:00:00:00:00:01", None))
+except RuntimeError:
+    pass
+asked = scanner.options["connection_parameters_preferences"][bu.hci.Phy.LE_1M]
+check("connection: interval 30-50 ms (as Linux), supervision 6 s; waiting: listens 15 ms in every 60",
+      (asked.connection_interval_min, asked.connection_interval_max, asked.supervision_timeout) == (30, 50, 6000)
+      and bu.bumble.device.DEVICE_DEFAULT_CONNECT_SCAN_WINDOW == 15
+      and bu.bumble.device.DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL == 60, vars(asked))
 
 
 # ---- leaving the network and root ----

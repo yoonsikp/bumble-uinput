@@ -127,6 +127,10 @@ def confine():
 
 
 def main(mode):
+    # Not paired: the service doesn't run (/etc/init.d/bumble-uinput), nor does this by hand: no
+    # uinput device, and the adapter isn't touched
+    if mode == "run" and not os.path.exists(os.path.join(STATE, "peer")):
+        sys.exit("bumble-uinput: not paired: /etc/init.d/bumble-uinput pair")
     own_state()
     if mode == "run":
         uinput_fd, sysname = uinput()

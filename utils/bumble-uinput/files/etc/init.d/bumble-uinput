@@ -6,10 +6,16 @@ START=95
 STOP=15
 USE_PROCD=1
 PROG=/usr/libexec/bumble-uinput
+PEER=/etc/bumble-uinput/peer   # written by pair
 
 extra_command "pair" "Pair a keyboard or mouse in pairing mode (the service stops meanwhile)"
 
+# Not paired (e.g. just installed): nothing runs. No uinput device, the adapter isn't touched
 start_service() {
+	if [ ! -s "$PEER" ]; then
+		logger -t bumble-uinput "not paired: /etc/init.d/bumble-uinput pair"
+		return 0
+	fi
 	procd_open_instance
 	procd_set_param command "$PROG" run
 	procd_set_param stdout 1
@@ -22,6 +28,7 @@ start_service() {
 # (whole seconds: OpenWrt's busybox sleep takes no fractions)
 service_started() {
 	local i
+	[ -s "$PEER" ] || return 0
 	for i in 1 2 3 4 5; do
 		[ -s /var/run/bumble-uinput/device ] && return
 		sleep 1

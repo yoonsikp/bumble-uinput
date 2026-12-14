@@ -38,7 +38,12 @@ uci commit d0
 ## States
 The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
 ```
- procd starts it (at boot, and again whenever it exits)
+ /etc/init.d/bumble-uinput start (at boot, before d0)
+   |
+   +-- no /etc/bumble-uinput/peer --> nothing runs: no uinput device, the adapter untouched
+   |                                  (logged: "not paired"; see pair, below)
+   v paired
+ procd starts it (and again whenever it exits)
    |
    v
  uinput device created, its name in /var/run/bumble-uinput/device
@@ -52,10 +57,8 @@ The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
    v
  firmware: Qualcomm over USB, Intel in its bootloader, reset, Realtek on its ROM
    |
-   +-- no /etc/bumble-uinput/peer --> waits until stopped (see pair, below)
-   |
-   v paired
- connecting (no time limit), <------------------------------------+
+   v
+ connecting (no time limit; listens 15 ms in every 60), <---------+
  already listening with the stored layout, if any                 |
    |                         |                                    |
    | keys stored             | no keys                            |
@@ -89,7 +92,7 @@ The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
    | its number typed                      | 60 s, nothing chosen
    | (without a terminal: the first found) |
    v                                       |
- pairing: type the passkey on it ---failed-+
+ pairing: type the passkey on it ---failed-+   (a hang-up: "disconnected during pairing")
    |                                       |
    | paired                                |
    v                                       |

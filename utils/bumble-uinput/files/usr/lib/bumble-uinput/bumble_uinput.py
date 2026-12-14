@@ -12,6 +12,7 @@ import traceback
 from dataclasses import dataclass, field
 
 import usb1
+import bumble.device
 from bumble import hci
 from bumble.core import UUID, AdvertisingData
 from bumble.device import ConnectionParametersPreferences, Device, DeviceConfiguration, Peer
@@ -25,6 +26,12 @@ import firmware
 SCROLL = 10    # scroll per unit of movement while the middle button is held (120: a wheel notch)
 # How long the link may go without a packet before it counts as lost (Bumble's default: 720 ms)
 SUPERVISION_TIMEOUT = 6000   # ms
+# Connection interval asked for: Linux's (30-50 ms); Bumble's 15-30 takes more airtime, which a
+# combo chip's Wi-Fi shares
+CONNECTION_INTERVAL = (30, 50)   # ms
+# While waiting for the keyboard: listen 15 ms in every 60 (Bumble: all the time), which leaves a
+# combo chip's Wi-Fi the radio; a keyboard just woken advertises every few ms to 30 ms
+bumble.device.DEVICE_DEFAULT_CONNECT_SCAN_WINDOW = 15   # ms (of DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL, 60)
 
 # Keyboard page usage -> Linux key code, as the kernel's hid-input maps them
 HID_KEYS = [
@@ -340,11 +347,16 @@ def without_twin_replies(host):
     """The patched RTL8723D firmware answers LE "enable encryption" (0x2019) twice: first tagged as
     a vendor command (0xFC19), then properly. Bumble takes the first as the answer and then has
     nowhere for the second. The vendor-tagged twin is dropped here; if no proper answer follows in
-    half a second, it's given on after all (as Bumble would have)."""
+    half a second, it's given on after all (as Bumble would have). An answer nobody waits for is
+    named in the log, once per command (Bumble only says "no pending response future to set")."""
     original = host.on_command_processed
+    named = set()
 
     def on_command_processed(event):
         pending = host.pending_command
+        if host.pending_response is None and event.command_opcode not in named:
+            named.add(event.command_opcode)
+            log(f"an answer nobody waited for: command {event.command_opcode:#06x} (named once)")
         twin = pending and 0xFC00 | (pending.op_code & 0x3FF)   # the same command number, as a vendor one
         if pending is not None and twin != pending.op_code and event.command_opcode == twin:
             def late():
@@ -381,7 +393,9 @@ async def serve(device, address, session, layout_path=None):
     """Connect to the device at ADDRESS and pass its reports on, until it disconnects. With the
     layout stored at LAYOUT_PATH (from the last connection), its reports are taken from the start:
     a bonded keyboard sends them as soon as the link is encrypted (the key that woke it too)."""
-    parameters = {hci.Phy.LE_1M: ConnectionParametersPreferences(supervision_timeout=SUPERVISION_TIMEOUT)}
+    parameters = {hci.Phy.LE_1M: ConnectionParametersPreferences(
+        connection_interval_min=CONNECTION_INTERVAL[0], connection_interval_max=CONNECTION_INTERVAL[1],
+        supervision_timeout=SUPERVISION_TIMEOUT)}
     connection = await device.connect(address, connection_parameters_preferences=parameters, timeout=None)
     gatt_client, callbacks = Peer(connection).gatt_client, {}
     stored = load_layout(layout_path, address) if layout_path else None
@@ -478,11 +492,8 @@ async def started(fd, state):
 
 
 async def serve_paired(device, out, state):
-    """The paired device's keys and pointer to OUT, for good."""
+    """The paired device's keys and pointer to OUT, for good (the launcher runs only once paired)."""
     peer = os.path.join(state, "peer")
-    if not os.path.exists(peer):
-        log("nothing paired yet: /etc/init.d/bumble-uinput pair")
-        await asyncio.Event().wait()
     await bridge(device, open(peer).read().strip(), Session(out), os.path.join(state, "layout.json"))
 
 
@@ -535,8 +546,15 @@ async def find_and_pair(device, state, seconds=60, choices=sys.stdin, interactiv
     await device.stop_scanning()
     address, name = found[index]
     log(f"pairing with {name} ({address})")
-    connection = await device.connect(address)
-    await connection.pair()
+    try:
+        connection = await device.connect(address)
+        await connection.pair()
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise   # we're being stopped
+        sys.exit(f"bumble-uinput: {name} disconnected during pairing; put it in pairing mode and try again")
+    except Exception as error:
+        sys.exit(f"bumble-uinput: pairing with {name} failed ({error}); put it in pairing mode and try again")
     with open(os.path.join(state, "peer"), "w") as f:
         f.write(f"{address}\n")
     log(f"paired with {name}; it's the one served from now on")
