@@ -13,10 +13,13 @@ try:
     import firmware
 except ImportError as error:
     sys.exit(f"needs Bumble ({error})")
+from bumble import hci
 from bumble.drivers import rtk
 from bumble.host import Host
+from bumble.transport.usb import AclPacketSplitter, EventPacketSplitter
 
 REAL = sys.argv[1] if len(sys.argv) > 1 else None
+INTERRUPT, BULK = hci.HCI_EVENT_PACKET, hci.HCI_ACL_DATA_PACKET   # how Bumble's USB source tags them
 failed = 0
 
 
@@ -32,27 +35,38 @@ def real(name):
 
 
 class Chip:
-    """A controller stand-in behind Bumble's host: ANSWER(opcode, parameters) gives the return
-    parameters (status first), or None for no answer. Commands go to .sent."""
+    """A controller stand-in behind Bumble's host, and its USB source: ANSWER(opcode, parameters)
+    gives the return parameters (status first), or None for no answer. Commands go to .sent; the
+    opcodes of those that came on the bulk endpoint also to .on_bulk."""
 
     def __init__(self, answer):
-        self.answer, self.sent = answer, []
+        self.answer, self.sent, self.on_bulk, self.endpoint = answer, [], [], None
+        self.splitters = {   # what comes in on each endpoint, as Bumble's USB source splits it
+            INTERRUPT: EventPacketSplitter(lambda packet: self.queue_packet(INTERRUPT, packet)),
+            BULK: AclPacketSplitter(lambda packet: self.queue_packet(BULK, packet)),
+        }
         self.host = Host(self, self)
         self.host.ready = True
 
     def set_packet_sink(self, sink):   # (as Bumble's source)
         pass
 
-    def on_packet(self, packet):   # a command from the host
+    def queue_packet(self, packet_type, data):
+        asyncio.get_running_loop().call_soon(self.host.on_packet, bytes([packet_type]) + data)
+
+    def on_packet(self, packet):   # a command from the host, on the control endpoint or on bulk
         opcode, length = struct.unpack_from("<HB", packet, 1)
         parameters = bytes(packet[4:4 + length])
+        self.endpoint = "bulk" if packet[0] == BULK else "control"
         self.sent.append((opcode, parameters))
+        if self.endpoint == "bulk":
+            self.on_bulk.append(opcode)
         reply = self.answer(opcode, parameters)
         if reply is not None:
             self.event(0x0E, bytes([1]) + struct.pack("<H", opcode) + reply)
 
-    def event(self, code, parameters):
-        asyncio.get_running_loop().call_soon(self.host.on_packet, bytes([4, code, len(parameters)]) + parameters)
+    def event(self, code, parameters, endpoint=INTERRUPT):
+        self.splitters[endpoint].feed(bytes([code, len(parameters)]) + parameters)
 
 
 def run(coroutine):
@@ -192,12 +206,14 @@ def intel_chip(sfi, mode=0x06, tlv=False):
             return bytes([0, 0x37, 0x13, 0x00, mode, 0x04, 1, 2, 3, 4])
         if opcode == 0xFC0D:
             return bytes(23)
-        if opcode == 0xFC09:
+        if opcode == 0xFC09:   # taken on the bulk endpoint only, and answered there
+            if chip.endpoint != "bulk":
+                return None
             if parameters[0] == 0x01:
                 state["sent"] += len(parameters) - 1
-            chip.event(0x0E, bytes([1, 0x09, 0xFC, 0]))
+            chip.event(0x0E, bytes([1, 0x09, 0xFC, 0]), BULK)
             if state["sent"] == payload:
-                chip.event(0xFF, bytes([0x06]))   # downloaded
+                chip.event(0xFF, bytes([0x06]), BULK)   # downloaded
             return None
         if opcode == 0xFC01:
             chip.event(0xFF, bytes([0x02]))   # booted
@@ -218,7 +234,7 @@ with tempfile.TemporaryDirectory() as folder:
         f.write(bytes([2, 0xAA, 0xBB, 1, 0xCC]))
     firmware.FIRMWARE = folder
     chip = intel_chip(sfi)
-    run(firmware.load_intel(chip.host))
+    run(firmware.load_intel(chip.host, chip))
     sends = [(p[0], len(p) - 1) for op, p in chip.sent if op == 0xFC09]
     check("AX201 (HrP) in its bootloader: ibt-19-0-4.sfi in secure sends of up to 252 bytes (header, "
           "key, signature, then commands to 4-byte boundaries), as btintel.c sends them",
@@ -228,23 +244,27 @@ with tempfile.TemporaryDirectory() as folder:
           reset == [bytes([0, 1, 0, 1]) + struct.pack("<I", 0x12345678)], reset)
     check("... then its .ddc, record by record",
           [p for op, p in chip.sent if op == 0xFC8B] == [bytes([2, 0xAA, 0xBB]), bytes([1, 0xCC])])
+    check("... the secure sends on the bulk endpoint (as btusb.c sends them), the rest on control",
+          chip.on_bulk == [op for op, _ in chip.sent if op == 0xFC09], chip.on_bulk)
+    check("... and afterwards, what comes in on bulk is ACL data again",
+          isinstance(chip.splitters[BULK], AclPacketSplitter))
     chip = intel_chip(sfi, tlv=True)
-    run(firmware.load_intel(chip.host))
+    run(firmware.load_intel(chip.host, chip))
     check("an older bootloader answering in the newer form: asked again, then the same",
           [p for op, p in chip.sent if op == 0xFC05] == [b"\xFF", b""] and
           [p[0] for op, p in chip.sent if op == 0xFC09][:5] == [0, 3, 3, 2, 2])
     chip = intel_chip(sfi, mode=0x23)
-    run(firmware.load_intel(chip.host))
+    run(firmware.load_intel(chip.host, chip))
     check("running its firmware already: left as it is", [op for op, _ in chip.sent] == [0xFC05])
     os.unlink(f"{folder}/intel/ibt-19-0-4.sfi")
     chip = intel_chip(sfi)
-    run(firmware.load_intel(chip.host))
+    run(firmware.load_intel(chip.host, chip))
     check("no .sfi: nothing sent", [op for op, _ in chip.sent] == [0xFC05, 0xFC0D])
 if REAL:
     firmware.FIRMWARE = REAL
     sfi = real("intel/ibt-19-0-4.sfi")
     chip = intel_chip(sfi)
-    run(firmware.load_intel(chip.host))
+    run(firmware.load_intel(chip.host, chip))
     sent = sum(len(p) - 1 for op, p in chip.sent if op == 0xFC09 and p[0] == 1)
     reset = [p for op, p in chip.sent if op == 0xFC01]
     check(f"the real ibt-19-0-4.sfi: all {len(sfi) - 644} bytes of commands sent, booted at an address",

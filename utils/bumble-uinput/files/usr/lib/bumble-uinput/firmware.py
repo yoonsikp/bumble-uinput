@@ -9,12 +9,14 @@ A chip already running its firmware is left as it is, and so is one not known he
 for one, has none to load).
 """
 import asyncio
+import contextlib
 import os
 import struct
 import time
 
 from bumble import hci
 from bumble.drivers import intel
+from bumble.transport.usb import EventPacketSplitter
 
 FIRMWARE = "/lib/firmware"
 
@@ -150,15 +152,16 @@ LEGACY_RSA = intel.BootParams(0, 128, 128, 256, 388, 256, 644)
 os.environ.setdefault(intel.INTEL_FIRMWARE_DIR_ENV, os.path.join(FIRMWARE, "intel"))   # Bumble's own lookup
 
 
-async def load_intel(host):
+async def load_intel(host, source):
     """An Intel chip in its bootloader: its firmware (.sfi) and settings (.ddc). The newer chips
-    (AX210 and later) by Bumble's driver, the older ones as btintel.c does it."""
+    (AX210 and later) by Bumble's driver, the older ones as btintel.c does it. SOURCE is the
+    USB transport's packet source."""
     host.ready = True   # commands before the reset
     reply = await command(host, 0xFC05, b"\xFF")   # read version, in the newer form if it can
     if reply[0]:
         raise RuntimeError(f"Intel read version: status {reply[0]:#x}")
     if len(reply) == 10 and reply[1] == 0x37:   # the older form: hardware platform 0x37 first
-        return await load_intel_legacy(host, reply)
+        return await load_intel_legacy(host, reply, source)
     at, variant = 1, None
     while at + 2 <= len(reply):   # type, length, value
         kind, length = reply[at], reply[at + 1]
@@ -169,11 +172,11 @@ async def load_intel(host):
         reply = await command(host, 0xFC05)
         if len(reply) != 10 or reply[0]:
             raise RuntimeError("Intel read version (older form) failed")
-        return await load_intel_legacy(host, reply)
+        return await load_intel_legacy(host, reply, source)
     await intel.Driver(host).load_firmware()
 
 
-async def load_intel_legacy(host, version):
+async def load_intel_legacy(host, version, source):
     _, _, variant, revision, mode, fw_revision, *_ = version
     if mode == 0x23:
         log(f"Intel variant {variant:#x}: running its firmware")
@@ -197,11 +200,34 @@ async def load_intel_legacy(host, version):
     if len(image) < LEGACY_RSA.write_offset:
         raise RuntimeError(f"{base}.sfi is too short")
     driver = intel.Driver(host)
-    await secure_load(driver, image, LEGACY_RSA)
+    with over_bulk(host, source):
+        await secure_load(driver, image, LEGACY_RSA)
     ddc = read(base + ".ddc")
     if ddc:
         await driver.load_device_config(ddc)
     log(f"Intel firmware {base}.sfi loaded" + (", with its .ddc" if ddc else ""))
+
+
+@contextlib.contextmanager
+def over_bulk(host, source):
+    """The bootloader's USB endpoints, as btusb.c uses them: secure sends go out on the bulk
+    endpoint (where Bumble's USB sink sends ACL data), and what comes in on it is events."""
+    acl_splitter = source.splitters[hci.HCI_ACL_DATA_PACKET]
+    source.splitters[hci.HCI_ACL_DATA_PACKET] = EventPacketSplitter(
+        lambda packet: source.queue_packet(hci.HCI_EVENT_PACKET, packet))
+
+    def send(packet):
+        data = bytes(packet)
+        if isinstance(packet, hci.HCI_Command) and packet.op_code == intel.HCI_INTEL_SECURE_SEND_COMMAND:
+            data = bytes([hci.HCI_ACL_DATA_PACKET]) + data[1:]
+        host.hci_sink.on_packet(data)
+
+    host.send_hci_packet = send
+    try:
+        yield
+    finally:
+        del host.send_hci_packet   # Bumble's own again
+        source.splitters[hci.HCI_ACL_DATA_PACKET] = acl_splitter
 
 
 async def secure_load(driver, image, layout):
@@ -219,7 +245,7 @@ async def secure_load(driver, image, layout):
 
     host.on("vendor_event", vendor_event)
     saved = host.on_packet
-    host.on_packet = driver.on_packet   # the bootloader answers on the bulk endpoint, as events
+    host.on_packet = driver.on_packet   # Bumble's driver paces the secure sends by their answers
     try:
         await driver.send_firmware_data(0x00, image[layout.css_header_offset:][:layout.css_header_size])
         await driver.send_firmware_data(0x03, image[layout.pki_offset:][:layout.pki_size])

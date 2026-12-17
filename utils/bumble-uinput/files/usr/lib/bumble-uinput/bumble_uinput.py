@@ -477,7 +477,7 @@ async def with_firmware(fd):
     without_twin_replies(host)
     if ids in firmware.INTEL_USB:
         try:
-            await asyncio.wait_for(firmware.load_intel(host), 30)
+            await asyncio.wait_for(firmware.load_intel(host, usb.source), 30)
         except Exception as error:
             log(f"firmware not loaded: {error or type(error).__name__}")
     await host.reset(driver_factory=None)   # Bumble's own drivers stay out
