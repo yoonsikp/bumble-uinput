@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """bumble-uinput: a Bluetooth LE keyboard or mouse as a uinput device.
 
-  bumble-uinput run    the service (/etc/init.d/bumble-uinput)
-  bumble-uinput pair   pair a keyboard or mouse in pairing mode (with the service stopped)
+  bumble-uinput run        the service (/etc/init.d/bumble-uinput)
+  bumble-uinput pair       pair a keyboard or mouse in pairing mode (with the service stopped)
+  bumble-uinput firmware   load the adapter's firmware and leave it at that (the init script, not paired)
 
 This part runs as root, briefly: it creates the uinput device (its kernel name goes to
 /var/run/bumble-uinput/device, for the init script), opens the first USB Bluetooth adapter (or
@@ -71,17 +72,21 @@ def adapter(chosen=""):
     return None
 
 
-def open_adapter():
+def open_adapter(wait=True):
     """The adapter's raw USB file, opened, its rights dropped to claiming its Bluetooth interfaces.
     Opened through a device file of its own, made from the numbers in /sys: whatever is (or isn't)
     at /dev/bus/usb doesn't matter. In /dev: /tmp (and /var/run) are mounted nodev, a device file
     there can't be opened. An id in the option adapter of /etc/config/bumble-uinput chooses one
-    (root's: not in STATE, which the user bumble can change)."""
+    (root's: not in STATE, which the user bumble can change). No adapter: waits for one, or with
+    WAIT false returns None."""
     chosen = uci("bumble-uinput.main.adapter").lower()
     if chosen and not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", chosen):
         sys.exit(f"bumble-uinput: /etc/config/bumble-uinput: adapter '{chosen}' isn't an id like 0bda:d723")
     if not (found := adapter(chosen)):
         what = f"the USB Bluetooth adapter {chosen}" if chosen else "a USB Bluetooth adapter"
+        if not wait:
+            print(f"bumble-uinput: no firmware loaded: {what} isn't there", flush=True)
+            return None
         print(f"bumble-uinput: waiting for {what}", flush=True)
         while not (found := adapter(chosen)):
             time.sleep(2)
@@ -114,8 +119,8 @@ def own_state():
         os.chown(path, user.pw_uid, user.pw_gid)
 
 
-def confine():
-    """Leave the network and root: the user bumble, which can't regain anything."""
+def confine(folder):
+    """Leave the network and root: the user bumble, which can't regain anything, in FOLDER."""
     os.unshare(os.CLONE_NEWNET)
     user = pwd.getpwnam(USER)
     os.setgroups([])
@@ -123,7 +128,7 @@ def confine():
     os.setuid(user.pw_uid)
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         sys.exit(f"bumble-uinput: no_new_privs refused: {os.strerror(ctypes.get_errno())}")
-    os.chdir(STATE)
+    os.chdir(folder)
 
 
 def main(mode):
@@ -131,15 +136,19 @@ def main(mode):
     # uinput device, and the adapter isn't touched
     if mode == "run" and not os.path.exists(os.path.join(STATE, "peer")):
         sys.exit("bumble-uinput: not paired: /etc/init.d/bumble-uinput pair")
-    own_state()
+    # firmware: no state, no uinput device, and no waiting for an adapter that isn't there
+    if mode != "firmware":
+        own_state()
     if mode == "run":
         uinput_fd, sysname = uinput()
         os.makedirs(RUN, mode=0o700, exist_ok=True)
         with open(os.path.join(RUN, "device"), "w") as f:
             f.write(sysname + "\n")
         print(f"bumble-uinput: uinput device {NAME} ({sysname})", flush=True)
-    fd = open_adapter()
-    confine()
+    fd = open_adapter(wait=mode != "firmware")
+    if fd is None:
+        return
+    confine("/" if mode == "firmware" else STATE)
     sys.path.insert(0, "/usr/lib/bumble-uinput")
     import bumble_uinput
     # Ends with os._exit: no clean-up of the adapter (see bumble_uinput.run); the kernel does it
@@ -147,8 +156,10 @@ def main(mode):
     try:
         if mode == "run":
             asyncio.run(bumble_uinput.run(fd, uinput_fd, STATE))
-        else:
+        elif mode == "pair":
             asyncio.run(bumble_uinput.pair(fd, STATE))
+        else:
+            asyncio.run(bumble_uinput.firmware_only(fd))
     except KeyboardInterrupt:
         code = 130
     except SystemExit as stop:
@@ -161,6 +172,6 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in ("run", "pair"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("run", "pair", "firmware"):
         sys.exit(__doc__.split("\n\n")[1])
     main(sys.argv[1])

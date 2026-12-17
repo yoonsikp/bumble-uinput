@@ -353,7 +353,7 @@ async def twins():
 asyncio.run(twins())
 
 
-# ---- not paired: nothing runs ----
+# ---- not paired: the firmware and nothing more ----
 def init_script(paired):
     """What /etc/init.d/bumble-uinput's start_service and service_started do, with procd stubbed."""
     with tempfile.TemporaryDirectory() as folder:
@@ -363,17 +363,18 @@ def init_script(paired):
                 f.write("F1:00:00:00:00:01\n")
         script = open(os.path.join(FILES, "etc/init.d/bumble-uinput")).read().replace("/etc/bumble-uinput/peer", peer)
         stubs = ("extra_command() { :; }; logger() { echo \"logger $*\"; }; procd_open_instance() { echo instance; }; "
-                 "procd_set_param() { :; }; procd_close_instance() { :; }; sleep() { echo sleep; }\n")
+                 "procd_set_param() { echo \"param $*\"; }; procd_close_instance() { :; }; sleep() { echo sleep; }\n")
         return subprocess.run(["sh", "-c", stubs + script + "\nstart_service; service_started"],
                               capture_output=True, text=True).stdout
 
 
 out = init_script(paired=False)
-check("init script, not paired: no process started, no wait, a hint in the log",
-      "instance" not in out and "sleep" not in out and "not paired" in out, out)
+check("init script, not paired: the firmware run alone, not restarted, no wait, a hint in the log",
+      out.count("instance") == 1 and "bumble-uinput firmware" in out and "respawn" not in out
+      and "sleep" not in out and "not paired" in out, out)
 out = init_script(paired=True)
-check("init script, paired: the process started (and the wait for its device)",
-      "instance" in out and "sleep" in out, out)
+check("init script, paired: the service started, restarted if it ends (and the wait for its device)",
+      out.count("instance") == 1 and "bumble-uinput run" in out and "respawn" in out and "sleep" in out, out)
 
 
 def untouched(*args):
@@ -389,6 +390,31 @@ except SystemExit as stop:
     check("launcher run, not paired: refuses before the uinput device and the adapter",
           "not paired" in str(stop.code) and os.listdir(launcher.STATE) == [], stop.code)
 launcher.STATE, launcher.open_adapter, launcher.uinput = saved
+
+saved = launcher.STATE, launcher.adapter, launcher.uinput, launcher.own_state
+launcher.STATE, launcher.adapter = tempfile.mkdtemp(), lambda chosen="": None
+launcher.uinput = launcher.own_state = untouched
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    launcher.main("firmware")
+check("launcher firmware, no adapter: says so and ends; no waiting, no state, no uinput device",
+      "no firmware loaded" in said.getvalue() and os.listdir(launcher.STATE) == [], said.getvalue())
+launcher.STATE, launcher.adapter, launcher.uinput, launcher.own_state = saved
+
+
+class Usb:   # the transport of an adapter: a controller on Bumble's in-memory link
+    def __init__(self):
+        self.source = Controller("adapter", link=LocalLink())
+        self.sink = AsyncPipeSink(self.source)
+
+
+saved = bu.transport, bu.Device
+bu.transport, bu.Device = lambda fd: (Usb(), (0x1234, 0x5678)), untouched
+with contextlib.redirect_stdout(io.StringIO()):
+    _, host = asyncio.run(bu.with_firmware(0))
+    asyncio.run(bu.firmware_only(0))
+check("firmware only: the adapter reset and asked for its version; no Bumble device made or powered on",
+      host.local_version is not None)
+bu.transport, bu.Device = saved
 
 
 # ---- pairing: the keyboard hangs up ----
@@ -462,7 +488,7 @@ else:
     if os.fork() == 0:
         launcher.STATE = tempfile.mkdtemp()
         os.chown(launcher.STATE, user.pw_uid, user.pw_gid)
-        launcher.confine()
+        launcher.confine(launcher.STATE)
         results = [os.getuid() == user.pw_uid and os.getgid() == user.pw_gid and os.getgroups() == []]
         results.append("NoNewPrivs:\t1" in open("/proc/self/status").read())
         try:

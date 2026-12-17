@@ -10,10 +10,16 @@ PEER=/etc/bumble-uinput/peer   # written by pair
 
 extra_command "pair" "Pair a keyboard or mouse in pairing mode (the service stops meanwhile)"
 
-# Not paired (e.g. just installed): nothing runs. No uinput device, the adapter isn't touched
+# Not paired (e.g. just installed): the adapter gets its firmware, once, and is left at that.
+# No uinput device, nothing listens, no process stays
 start_service() {
 	if [ ! -s "$PEER" ]; then
 		logger -t bumble-uinput "not paired: /etc/init.d/bumble-uinput pair"
+		procd_open_instance
+		procd_set_param command "$PROG" firmware
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_close_instance
 		return 0
 	fi
 	procd_open_instance

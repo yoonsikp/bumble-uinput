@@ -468,10 +468,10 @@ async def bridge(device, address, session, layout_path=None):
         await asyncio.sleep(1)
 
 
-async def started(fd, state):
-    """The adapter on FD, with its firmware (see firmware.py), as a powered Bumble device with its
-    key store. A chip whose firmware didn't load is used as it is: on its ROM it works too, if
-    less well (an Intel chip left in its bootloader won't, and the reset fails)."""
+async def with_firmware(fd):
+    """The adapter on FD, reset, with its firmware (see firmware.py): its transport and Bumble
+    host. A chip whose firmware didn't load is used as it is: on its ROM it works too, if less
+    well (an Intel chip left in its bootloader won't, and the reset fails)."""
     usb, ids = transport(fd)
     host = Host(usb.source, usb.sink)
     without_twin_replies(host)
@@ -485,6 +485,12 @@ async def started(fd, state):
         await firmware.load_realtek(host)
     except Exception as error:
         log(f"firmware not loaded: {error or type(error).__name__}")
+    return usb, host
+
+
+async def started(fd, state):
+    """The adapter on FD with its firmware, as a powered Bumble device with its key store."""
+    usb, host = await with_firmware(fd)
     device = Device(config=DeviceConfiguration.from_file(os.path.join(state, "device.json")), host=host)
     await device.power_on()
     setup(device, os.path.join(state, "keys.json"))
@@ -572,3 +578,8 @@ async def run(fd, uinput_fd, state):
 async def pair(fd, state):
     _, device = await started(fd, state)
     await find_and_pair(device, state)
+
+
+async def firmware_only(fd):
+    """The adapter's firmware loaded, and nothing more: it isn't powered on, nothing listens."""
+    await with_firmware(fd)

@@ -40,8 +40,10 @@ The service (`/etc/init.d/bumble-uinput start`, and at boot before d0):
 ```
  /etc/init.d/bumble-uinput start (at boot, before d0)
    |
-   +-- no /etc/bumble-uinput/peer --> nothing runs: no uinput device, the adapter untouched
-   |                                  (logged: "not paired"; see pair, below)
+   +-- no /etc/bumble-uinput/peer --> the adapter gets its firmware (as below), once: confined,
+   |                                  no uinput device, nothing listens, the process ends
+   |                                  (logged: "not paired"; see pair, below). No adapter
+   |                                  at that moment: nothing
    v paired
  procd starts it (and again whenever it exits)
    |
